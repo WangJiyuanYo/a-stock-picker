@@ -9,8 +9,15 @@ import sys
 from datetime import datetime
 from typing import List
 
-from stock_selector import StockSelector, Stock, Strategy, TradingSignal, format_signal
+from stock_selector import (
+    StockSelector, Stock, Strategy, TradingSignal,
+    format_signal, format_position_plan, format_risk_metrics,
+)
 from market_data import MarketDataFetcher
+from institutional_strategy import (
+    InstitutionalSelector, PositionManager, RiskManager,
+    EconomicCycle, CYCLE_SECTOR_MAPPING, format_cycle_analysis,
+)
 
 
 class StockSelectionSkill:
@@ -19,6 +26,7 @@ class StockSelectionSkill:
     def __init__(self):
         self.selector = StockSelector()
         self.fetcher = MarketDataFetcher()
+        self.inst_selector = InstitutionalSelector()
 
     def run_interactive(self):
         """交互式运行"""
@@ -29,13 +37,22 @@ class StockSelectionSkill:
         print("=" * 60)
 
         while True:
-            print("\n请选择选股策略:")
+            print("\n请选择策略:")
+            print("--- 散户策略 ---")
             print("1. 刀刀选股策略 - 从强势板块选龙头股")
             print("2. 梦圆选股策略 - 根据美股选A股")
             print("3. 查看当前强势板块")
+            print("--- 机构策略 ---")
+            print("4. 价值投资策略 - 低估值优质公司")
+            print("5. 多因子量化策略 - 质量+价值+动量")
+            print("6. 资金流向策略 - 跟踪主力资金")
+            print("7. 行业轮动策略 - 经济周期配置")
+            print("--- 持仓管理 ---")
+            print("8. 仓位管理 - 建仓/减仓计划")
+            print("9. 组合风险分析")
             print("0. 退出")
 
-            choice = input("\n请输入选项 (0-3): ").strip()
+            choice = input("\n请输入选项 (0-9): ").strip()
 
             if choice == "0":
                 print("\n感谢使用，再见！")
@@ -46,6 +63,18 @@ class StockSelectionSkill:
                 self._run_mengyuan_strategy()
             elif choice == "3":
                 self._show_strong_sectors()
+            elif choice == "4":
+                self._run_value_strategy()
+            elif choice == "5":
+                self._run_multifactor_strategy()
+            elif choice == "6":
+                self._run_fundflow_strategy()
+            elif choice == "7":
+                self._run_sector_rotation()
+            elif choice == "8":
+                self._run_position_manager()
+            elif choice == "9":
+                self._run_risk_analysis()
             else:
                 print("无效选项，请重新输入")
 
@@ -138,12 +167,274 @@ class StockSelectionSkill:
         for i, sector in enumerate(sectors[:10], 1):
             print(f"{i:2d}. {sector.name:<10} {sector.change_pct:+.2f}%")
 
+    def _run_value_strategy(self):
+        """运行价值投资策略"""
+        print("\n" + "=" * 60)
+        print("       价值投资策略执行中...")
+        print("=" * 60)
+
+        sectors = self.fetcher.get_a_share_sectors()
+        if not sectors:
+            print("获取板块数据失败")
+            return
+
+        # 获取前5个板块的个股
+        all_stocks = []
+        for sector in sectors[:5]:
+            stocks = self.fetcher.get_sector_stocks(sector.name)
+            all_stocks.extend(stocks)
+
+        if not all_stocks:
+            print("获取个股数据失败")
+            return
+
+        # 补充基本面数据
+        print("正在获取基本面数据...")
+        all_stocks = self.fetcher.enrich_stocks_with_fundamentals(all_stocks)
+
+        signals = self.inst_selector.select_by_value(all_stocks)
+
+        if not signals:
+            print("未找到符合条件的价值股")
+            return
+
+        print(f"\n价值投资推荐 ({len(signals)}只):")
+        print("-" * 60)
+        for i, signal in enumerate(signals, 1):
+            print(f"\n【第{i}只】")
+            print(format_signal(signal))
+
+    def _run_multifactor_strategy(self):
+        """运行多因子量化策略"""
+        print("\n" + "=" * 60)
+        print("       多因子量化策略执行中...")
+        print("=" * 60)
+
+        sectors = self.fetcher.get_a_share_sectors()
+        if not sectors:
+            print("获取板块数据失败")
+            return
+
+        all_stocks = []
+        for sector in sectors[:5]:
+            stocks = self.fetcher.get_sector_stocks(sector.name)
+            all_stocks.extend(stocks)
+
+        if not all_stocks:
+            print("获取个股数据失败")
+            return
+
+        print("正在获取基本面和资金流向数据...")
+        all_stocks = self.fetcher.enrich_stocks_with_fundamentals(all_stocks)
+
+        signals = self.inst_selector.select_by_multi_factor(all_stocks)
+
+        if not signals:
+            print("未找到符合条件的股票")
+            return
+
+        print(f"\n多因子量化推荐 ({len(signals)}只):")
+        print("-" * 60)
+        for i, signal in enumerate(signals, 1):
+            print(f"\n【第{i}只】")
+            print(format_signal(signal))
+
+    def _run_fundflow_strategy(self):
+        """运行资金流向策略"""
+        print("\n" + "=" * 60)
+        print("       资金流向策略执行中...")
+        print("=" * 60)
+
+        # 先看板块资金流向
+        print("正在获取板块资金流向...")
+        sector_flow = self.fetcher.get_sector_fund_flow()
+        if sector_flow:
+            print("\n今日板块资金净流入TOP5:")
+            for i, sf in enumerate(sector_flow[:5], 1):
+                net = sf["main_net"] / 1e8 if sf["main_net"] != 0 else 0
+                print(f"  {i}. {sf['name']}: 主力净流入{net:.2f}亿, 涨跌幅{sf['change_pct']:.2f}%")
+
+        # 获取个股数据
+        sectors = self.fetcher.get_a_share_sectors()
+        all_stocks = []
+        for sector in sectors[:5]:
+            stocks = self.fetcher.get_sector_stocks(sector.name)
+            all_stocks.extend(stocks)
+
+        if not all_stocks:
+            print("获取个股数据失败")
+            return
+
+        print("\n正在获取资金流向数据...")
+        all_stocks = self.fetcher.enrich_stocks_with_fundamentals(all_stocks)
+
+        signals = self.inst_selector.select_by_fund_flow(all_stocks)
+
+        if not signals:
+            print("未找到资金流入明显的股票")
+            return
+
+        print(f"\n资金流向推荐 ({len(signals)}只):")
+        print("-" * 60)
+        for i, signal in enumerate(signals, 1):
+            print(f"\n【第{i}只】")
+            print(format_signal(signal))
+
+    def _run_sector_rotation(self):
+        """运行行业轮动策略"""
+        print("\n" + "=" * 60)
+        print("       行业轮动策略执行中...")
+        print("=" * 60)
+
+        # 让用户选择经济周期
+        print("\n请选择当前经济周期阶段:")
+        print("1. 复苏期 - 利率低、消费回暖")
+        print("2. 繁荣期 - 企业盈利改善")
+        print("3. 滞涨期 - 通胀高企、防御为主")
+        print("4. 衰退期 - 经济下行、降息预期")
+
+        cycle_map = {
+            "1": EconomicCycle.RECOVERY,
+            "2": EconomicCycle.EXPANSION,
+            "3": EconomicCycle.SLOWDOWN,
+            "4": EconomicCycle.RECESSION,
+        }
+
+        choice = input("\n请输入选项 (1-4，默认1): ").strip() or "1"
+        cycle = cycle_map.get(choice, EconomicCycle.RECOVERY)
+
+        print(format_cycle_analysis(cycle, {}))
+
+        # 获取目标行业
+        config = CYCLE_SECTOR_MAPPING[cycle]
+        target_sectors = config["优先行业"]
+
+        all_stocks = []
+        sectors = self.fetcher.get_a_share_sectors()
+        for sector in sectors:
+            if sector.name in target_sectors:
+                stocks = self.fetcher.get_sector_stocks(sector.name)
+                all_stocks.extend(stocks)
+
+        if not all_stocks:
+            # 如果精确匹配不到，用所有板块数据按行业筛选
+            for sector in sectors[:10]:
+                stocks = self.fetcher.get_sector_stocks(sector.name)
+                all_stocks.extend(stocks)
+
+        if not all_stocks:
+            print("获取个股数据失败")
+            return
+
+        signals = self.inst_selector.select_by_sector_rotation(all_stocks, cycle)
+
+        if not signals:
+            print("当前周期下未找到合适的轮动标的")
+            return
+
+        print(f"\n行业轮动推荐 ({len(signals)}只):")
+        print("-" * 60)
+        for i, signal in enumerate(signals, 1):
+            print(f"\n【第{i}只】")
+            print(format_signal(signal))
+
+    def _run_position_manager(self):
+        """运行仓位管理"""
+        print("\n" + "=" * 60)
+        print("       仓位管理")
+        print("=" * 60)
+
+        code = input("\n请输入股票代码 (如 600519): ").strip()
+        if not code:
+            print("未输入股票代码")
+            return
+
+        # 获取行情
+        quote = self.fetcher.get_realtime_quote(code)
+        if not quote:
+            print(f"获取{code}行情失败")
+            return
+
+        total_pct = input("请输入目标总仓位 (默认30%): ").strip()
+        total_pct = float(total_pct) if total_pct else 30.0
+
+        stock = Stock(
+            code=code,
+            name=quote.get("name", code),
+            price=quote.get("price", 0),
+            change_pct=quote.get("change_pct", 0),
+            volume=quote.get("volume", 0),
+            turnover_rate=0,
+            market_cap=0,
+            sector="未知",
+        )
+
+        # 生成建仓计划
+        plan = PositionManager.create_build_plan(stock, total_pct)
+        print(format_position_plan(plan))
+
+        # ATR仓位计算
+        print("\n【ATR仓位计算】")
+        total_capital = input("请输入总资金 (默认100万): ").strip()
+        total_capital = float(total_capital) if total_capital else 1000000
+
+        atr = input("请输入ATR值 (默认为价格的2%): ").strip()
+        atr = float(atr) if atr else stock.price * 0.02
+
+        result = PositionManager.calculate_position_by_atr(
+            total_capital=total_capital,
+            risk_per_trade_pct=2.0,
+            atr=atr,
+            price=stock.price,
+        )
+        print(f"\n  可买股数: {result['shares']}股")
+        print(f"  仓位市值: {result['position_value']:.0f}元")
+        print(f"  仓位占比: {result['position_pct']:.2f}%")
+        print(f"  止损价格: {result['stop_loss']}")
+        print(f"  单笔最大亏损: {result['max_loss']:.0f}元")
+
+    def _run_risk_analysis(self):
+        """运行组合风险分析"""
+        print("\n" + "=" * 60)
+        print("       组合风险分析")
+        print("=" * 60)
+
+        # 使用示例持仓数据
+        print("\n示例持仓数据（实际使用时可从持仓系统导入）:")
+        positions = [
+            {"code": "300750", "name": "宁德时代", "sector": "锂电池",
+             "position_pct": 20, "beta": 1.3},
+            {"code": "002475", "name": "立讯精密", "sector": "消费电子",
+             "position_pct": 15, "beta": 1.2},
+            {"code": "600519", "name": "贵州茅台", "sector": "白酒",
+             "position_pct": 12, "beta": 0.8},
+            {"code": "000001", "name": "平安银行", "sector": "银行",
+             "position_pct": 10, "beta": 0.6},
+            {"code": "601318", "name": "中国平安", "sector": "保险",
+             "position_pct": 15, "beta": 0.9},
+        ]
+
+        for p in positions:
+            print(f"  {p['name']}({p['code']}): {p['sector']} {p['position_pct']}%")
+
+        risk = RiskManager.calculate_portfolio_risk(positions)
+        print(format_risk_metrics(risk))
+
     def run_single_strategy(self, strategy: str):
         """运行单个策略"""
-        if strategy == "dao":
-            self._run_dao_strategy()
-        elif strategy == "mengyuan":
-            self._run_mengyuan_strategy()
+        strategy_map = {
+            "dao": self._run_dao_strategy,
+            "mengyuan": self._run_mengyuan_strategy,
+            "value": self._run_value_strategy,
+            "multi_factor": self._run_multifactor_strategy,
+            "fund_flow": self._run_fundflow_strategy,
+            "sector_rotation": self._run_sector_rotation,
+            "position": self._run_position_manager,
+            "risk": self._run_risk_analysis,
+        }
+        func = strategy_map.get(strategy)
+        if func:
+            func()
         else:
             print(f"未知策略: {strategy}")
 
@@ -154,8 +445,11 @@ def main():
     parser.add_argument(
         "strategy",
         nargs="?",
-        choices=["dao", "mengyuan"],
-        help="选股策略 (dao=刀刀选股, mengyuan=梦圆选股)",
+        choices=["dao", "mengyuan", "value", "multi_factor", "fund_flow",
+                 "sector_rotation", "position", "risk"],
+        help="策略: dao=刀刀, mengyuan=梦圆, value=价值投资, "
+             "multi_factor=多因子, fund_flow=资金流向, "
+             "sector_rotation=行业轮动, position=仓位管理, risk=风险分析",
     )
     parser.add_argument(
         "--interactive", "-i",

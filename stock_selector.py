@@ -14,6 +14,10 @@ from enum import Enum
 class Strategy(Enum):
     DAO = "dao"  # 刀刀选股策略
     MENGYUAN = "mengyuan"  # 梦圆选股策略
+    VALUE = "value"  # 价值投资策略
+    MULTI_FACTOR = "multi_factor"  # 多因子量化策略
+    FUND_FLOW = "fund_flow"  # 资金流向策略
+    SECTOR_ROTATION = "sector_rotation"  # 行业轮动策略
 
 
 @dataclass
@@ -27,6 +31,23 @@ class Stock:
     turnover_rate: float
     market_cap: float
     sector: str
+    # 机构级扩展字段（基本面）
+    pe: float = 0.0  # 市盈率
+    pb: float = 0.0  # 市净率
+    roe: float = 0.0  # 净资产收益率 (%)
+    dividend_yield: float = 0.0  # 股息率 (%)
+    revenue_growth: float = 0.0  # 营收增长率 (%)
+    net_profit_growth: float = 0.0  # 净利润增长率 (%)
+    debt_ratio: float = 0.0  # 资产负债率 (%)
+    # 资金流向
+    main_fund_flow: float = 0.0  # 主力资金净流入（万元）
+    north_fund_flow: float = 0.0  # 北向资金净流入（万元）
+    big_order_ratio: float = 0.0  # 大单比例 (%)
+    # 技术指标
+    atr: float = 0.0  # ATR（平均真实波幅）
+    ma5: float = 0.0  # 5日均线
+    ma20: float = 0.0  # 20日均线
+    ma60: float = 0.0  # 60日均线
 
 
 @dataclass
@@ -47,6 +68,67 @@ class TradingSignal:
     take_profit: float
     position_pct: float
     reason: str
+    # 机构级扩展字段
+    take_profit_levels: List[Dict] = None  # 分阶梯止盈 [{price, sell_pct, trigger_pct}]
+    max_position: float = 60.0  # 最大允许仓位 (%)
+    holding_period: str = "short"  # 持有周期: short(短线)/medium(中线)/long(长线)
+    risk_reward_ratio: float = 0.0  # 风险收益比
+    confidence: float = 0.0  # 策略置信度 (0-100)
+
+    def __post_init__(self):
+        if self.take_profit_levels is None:
+            self.take_profit_levels = []
+
+
+@dataclass
+class PositionPlan:
+    """仓位管理计划"""
+    stock_code: str
+    stock_name: str
+    current_price: float
+    # 建仓计划
+    total_position_pct: float  # 目标总仓位 (%)
+    build_steps: List[Dict] = None  # 分批建仓 [{price, pct, trigger}]
+    # 减仓计划
+    reduce_steps: List[Dict] = None  # 分批减仓 [{price, pct, trigger}]
+    # 止损止盈
+    stop_loss: float = 0.0
+    stop_loss_type: str = "fixed"  # fixed(固定)/trailing(移动)/time(时间)
+    take_profit_levels: List[Dict] = None  # 分阶梯止盈
+    # 风险参数
+    max_loss_pct: float = 2.0  # 单票最大亏损占总资金比例 (%)
+    holding_days_limit: int = 0  # 最大持有天数，0=不限
+    # 建仓状态
+    current_position_pct: float = 0.0  # 当前已建仓位 (%)
+    avg_cost: float = 0.0  # 持仓成本
+
+    def __post_init__(self):
+        if self.build_steps is None:
+            self.build_steps = []
+        if self.reduce_steps is None:
+            self.reduce_steps = []
+        if self.take_profit_levels is None:
+            self.take_profit_levels = []
+
+
+@dataclass
+class RiskMetrics:
+    """组合风险指标"""
+    total_exposure: float = 0.0  # 总仓位 (%)
+    sector_exposure: Dict[str, float] = None  # 各行业仓位占比
+    max_single_position: float = 0.0  # 最大单票仓位 (%)
+    portfolio_beta: float = 1.0  # 组合 beta
+    correlation_matrix: Dict = None  # 持仓相关性
+    max_drawdown_limit: float = 15.0  # 最大回撤限制 (%)
+    current_drawdown: float = 0.0  # 当前回撤 (%)
+    var_95: float = 0.0  # 95% VaR（日度）
+    sharpe_ratio: float = 0.0  # 夏普比率
+
+    def __post_init__(self):
+        if self.sector_exposure is None:
+            self.sector_exposure = {}
+        if self.correlation_matrix is None:
+            self.correlation_matrix = {}
 
 
 class StockSelector:
@@ -236,16 +318,122 @@ class StockSelector:
 
 def format_signal(signal: TradingSignal) -> str:
     """格式化交易信号输出"""
-    return f"""
-股票代码: {signal.stock.code}
-股票名称: {signal.stock.name}
-当前价格: {signal.stock.price}
-买入价格: {signal.buy_price}
-止损价格: {signal.stop_loss} (下跌8%)
-止盈价格: {signal.take_profit} (上涨15%)
-初始仓位: {signal.position_pct}%
-推荐理由: {signal.reason}
-"""
+    lines = [
+        f"股票代码: {signal.stock.code}",
+        f"股票名称: {signal.stock.name}",
+        f"当前价格: {signal.stock.price}",
+        f"买入价格: {signal.buy_price}",
+        f"止损价格: {signal.stop_loss} (下跌8%)",
+        f"止盈价格: {signal.take_profit} (上涨15%)",
+        f"初始仓位: {signal.position_pct}%",
+        f"推荐理由: {signal.reason}",
+    ]
+
+    # 机构级扩展信息
+    if signal.take_profit_levels:
+        lines.append("分阶梯止盈:")
+        for level in signal.take_profit_levels:
+            lines.append(
+                f"  涨幅{level['trigger_pct']}%时卖出{level['sell_pct']}%"
+            )
+    if signal.holding_period != "short":
+        period_map = {"medium": "中线(1-3个月)", "long": "长线(3个月以上)"}
+        lines.append(f"建议持有: {period_map.get(signal.holding_period, signal.holding_period)}")
+    if signal.risk_reward_ratio > 0:
+        lines.append(f"风险收益比: {signal.risk_reward_ratio:.2f}")
+    if signal.confidence > 0:
+        lines.append(f"策略置信度: {signal.confidence:.0f}%")
+    if signal.max_position < 60:
+        lines.append(f"最大仓位: {signal.max_position}%")
+
+    return "\n".join(lines)
+
+
+def format_position_plan(plan: PositionPlan) -> str:
+    """格式化仓位管理计划"""
+    lines = [
+        f"{'='*50}",
+        f"仓位管理计划: {plan.stock_name} ({plan.stock_code})",
+        f"{'='*50}",
+        f"当前价格: {plan.current_price}",
+        f"目标总仓位: {plan.total_position_pct}%",
+        f"当前已建仓位: {plan.current_position_pct}%",
+        f"持仓成本: {plan.avg_cost}",
+    ]
+
+    if plan.build_steps:
+        lines.append("\n【建仓计划】")
+        for i, step in enumerate(plan.build_steps, 1):
+            lines.append(
+                f"  第{i}批: {step['trigger']} -> 买入{step['pct']}%"
+                f"  (参考价: {step['price']})"
+            )
+
+    if plan.reduce_steps:
+        lines.append("\n【减仓计划】")
+        for i, step in enumerate(plan.reduce_steps, 1):
+            lines.append(
+                f"  第{i}批: {step['trigger']} -> 卖出{step['pct']}%"
+                f"  (参考价: {step['price']})"
+            )
+
+    if plan.stop_loss > 0:
+        lines.append(f"\n止损价格: {plan.stop_loss} ({plan.stop_loss_type})")
+
+    if plan.take_profit_levels:
+        lines.append("\n【止盈计划】")
+        for level in plan.take_profit_levels:
+            lines.append(
+                f"  涨幅{level['trigger_pct']}% -> 卖出{level['sell_pct']}%"
+            )
+
+    if plan.max_loss_pct > 0:
+        lines.append(f"\n单票最大亏损: 总资金的{plan.max_loss_pct}%")
+    if plan.holding_days_limit > 0:
+        lines.append(f"最大持有天数: {plan.holding_days_limit}天")
+
+    return "\n".join(lines)
+
+
+def format_risk_metrics(risk: RiskMetrics) -> str:
+    """格式化风险指标"""
+    lines = [
+        f"{'='*50}",
+        f"组合风险分析报告",
+        f"{'='*50}",
+        f"总仓位: {risk.total_exposure:.1f}%",
+        f"最大单票仓位: {risk.max_single_position:.1f}%",
+        f"组合Beta: {risk.portfolio_beta:.2f}",
+        f"当前回撤: {risk.current_drawdown:.2f}%",
+        f"最大回撤限制: {risk.max_drawdown_limit:.1f}%",
+        f"95%VaR(日度): {risk.var_95:.2f}%",
+        f"夏普比率: {risk.sharpe_ratio:.2f}",
+    ]
+
+    if risk.sector_exposure:
+        lines.append("\n【行业仓位分布】")
+        for sector, pct in sorted(
+            risk.sector_exposure.items(), key=lambda x: x[1], reverse=True
+        ):
+            bar = "█" * int(pct / 2)
+            lines.append(f"  {sector:<10} {pct:5.1f}% {bar}")
+
+    # 风险警告
+    warnings = []
+    if risk.total_exposure > 80:
+        warnings.append("⚠️ 总仓位过高，建议控制在80%以内")
+    if risk.max_single_position > 25:
+        warnings.append("⚠️ 单票仓位过重，建议不超过25%")
+    if risk.current_drawdown > risk.max_drawdown_limit * 0.8:
+        warnings.append("⚠️ 接近最大回撤限制，考虑减仓")
+    if any(pct > 30 for pct in risk.sector_exposure.values()):
+        warnings.append("⚠️ 行业集中度过高，建议分散配置")
+
+    if warnings:
+        lines.append("\n【风险警告】")
+        lines.extend(f"  {w}" for w in warnings)
+
+    return "\n".join(lines)
 
 
 def main():

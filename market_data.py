@@ -391,6 +391,221 @@ class MarketDataFetcher:
 
         return df
 
+    # ============ 机构级数据接口 ============
+
+    def get_stock_fundamentals(self, codes: List[str]) -> Dict[str, Dict]:
+        """
+        获取个股基本面数据
+        返回: {code: {pe, pb, roe, dividend_yield, revenue_growth, ...}}
+        使用 akshare 的个股指标接口
+        """
+        if not HAS_AKSHARE:
+            print("获取基本面数据需要安装akshare: pip install akshare")
+            return {}
+
+        cache_key = f"fundamentals_{'_'.join(sorted(codes[:5]))}"
+        if self._is_cache_valid(cache_key, seconds=3600):  # 缓存1小时
+            return self._cache[cache_key]
+
+        results = {}
+        for code in codes:
+            try:
+                # 使用akshare获取个股基本面指标（乐咕乐股源）
+                df = ak.stock_a_indicator_lg(symbol=code)
+                if df.empty:
+                    continue
+
+                latest = df.iloc[-1]
+                results[code] = {
+                    "pe": float(latest.get("pe", 0)),
+                    "pe_ttm": float(latest.get("pe_ttm", 0)),
+                    "pb": float(latest.get("pb", 0)),
+                    "ps": float(latest.get("ps", 0)),
+                    "dv_ratio": float(latest.get("dv_ratio", 0)),  # 股息率
+                    "total_mv": float(latest.get("total_mv", 0)),  # 总市值(万元)
+                }
+            except Exception as e:
+                # 备选方案：使用东方财富个股页面
+                try:
+                    df2 = ak.stock_individual_info_em(symbol=code)
+                    if not df2.empty:
+                        info = dict(zip(df2["item"], df2["value"]))
+                        results[code] = {
+                            "pe": float(info.get("市盈率(动态)", 0) or 0),
+                            "pe_ttm": float(info.get("市盈率(TTM)", 0) or 0),
+                            "pb": float(info.get("市净率", 0) or 0),
+                            "ps": 0,
+                            "dv_ratio": float(info.get("股息率", 0) or 0),
+                            "total_mv": float(info.get("总市值", 0) or 0) / 1e4,
+                        }
+                except Exception as e2:
+                    print(f"获取{code}基本面数据失败: {e2}")
+
+        self._cache[cache_key] = results
+        self._cache_time[cache_key] = datetime.now()
+        return results
+
+    def get_fund_flow(self, code: str) -> Optional[Dict]:
+        """
+        获取个股资金流向数据
+        返回: {main_net, big_order_pct, ...}
+        使用 akshare 的资金流向接口
+        """
+        if not HAS_AKSHARE:
+            print("获取资金流向需要安装akshare: pip install akshare")
+            return None
+
+        cache_key = f"fund_flow_{code}"
+        if self._is_cache_valid(cache_key, seconds=600):  # 缓存10分钟
+            return self._cache[cache_key]
+
+        try:
+            # 获取个股资金流向（东方财富源）
+            df = ak.stock_individual_fund_flow(stock=code, market="sh" if code.startswith("6") else "sz")
+            if df.empty:
+                return None
+
+            latest = df.iloc[-1]
+            result = {
+                "main_net": float(latest.get("主力净流入-净额", 0) or 0),  # 主力净流入
+                "main_pct": float(latest.get("主力净流入-净占比", 0) or 0),  # 主力净占比
+                "big_order_net": float(latest.get("超大单净流入-净额", 0) or 0),
+                "big_order_pct": float(latest.get("超大单净流入-净占比", 0) or 0),
+                "date": str(latest.get("日期", "")),
+            }
+
+            self._cache[cache_key] = result
+            self._cache_time[cache_key] = datetime.now()
+            return result
+
+        except Exception as e:
+            print(f"获取{code}资金流向失败: {e}")
+            return None
+
+    def get_sector_fund_flow(self) -> List[Dict]:
+        """
+        获取板块资金流向数据
+        返回: [{name, main_net, change_pct, ...}]
+        """
+        if not HAS_AKSHARE:
+            print("获取板块资金流向需要安装akshare: pip install akshare")
+            return []
+
+        cache_key = "sector_fund_flow"
+        if self._is_cache_valid(cache_key, seconds=600):
+            return self._cache[cache_key]
+
+        try:
+            df = ak.stock_sector_fund_flow_rank(indicator="今日", sector_type="行业资金流")
+            if df.empty:
+                return []
+
+            results = []
+            for _, row in df.iterrows():
+                results.append({
+                    "name": row.get("名称", ""),
+                    "change_pct": float(row.get("今日涨跌幅", 0) or 0),
+                    "main_net": float(row.get("今日主力净流入-净额", 0) or 0),
+                    "main_pct": float(row.get("今日主力净流入-净占比", 0) or 0),
+                })
+
+            self._cache[cache_key] = results
+            self._cache_time[cache_key] = datetime.now()
+            return results
+
+        except Exception as e:
+            print(f"获取板块资金流向失败: {e}")
+            return []
+
+    def get_north_fund_flow(self) -> Optional[Dict]:
+        """
+        获取北向资金（沪股通+深股通）净流入数据
+        返回: {total, sh_net, sz_net, date}
+        """
+        if not HAS_AKSHARE:
+            print("获取北向资金需要安装akshare: pip install akshare")
+            return None
+
+        cache_key = "north_fund"
+        if self._is_cache_valid(cache_key, seconds=600):
+            return self._cache[cache_key]
+
+        try:
+            # 获取北向资金历史数据
+            df = ak.stock_hsgt_north_net_flow_in_em(symbol="北上")
+            if df.empty:
+                return None
+
+            latest = df.iloc[-1]
+            result = {
+                "total": float(latest.get("当日净流入", 0) or 0),
+                "date": str(latest.get("日期", "")),
+            }
+
+            self._cache[cache_key] = result
+            self._cache_time[cache_key] = datetime.now()
+            return result
+
+        except Exception as e:
+            print(f"获取北向资金数据失败: {e}")
+            return None
+
+    def get_stock_detail(self, code: str) -> Optional[Dict]:
+        """
+        获取单只股票的完整数据（行情+基本面+资金流向）
+        返回合并后的数据字典
+        """
+        result = {"code": code}
+
+        # 实时行情
+        quote = self.get_realtime_quote(code)
+        if quote:
+            result.update(quote)
+
+        # 基本面
+        fundamentals = self.get_stock_fundamentals([code])
+        if code in fundamentals:
+            result.update(fundamentals[code])
+
+        # 资金流向
+        fund_flow = self.get_fund_flow(code)
+        if fund_flow:
+            result["main_fund_flow"] = fund_flow.get("main_net", 0)
+            result["big_order_ratio"] = fund_flow.get("big_order_pct", 0)
+
+        return result if len(result) > 1 else None
+
+    def enrich_stocks_with_fundamentals(self, stocks: List) -> List:
+        """
+        为股票列表补充基本面和资金流向数据
+        修改 Stock 对象的扩展字段
+        """
+        if not HAS_AKSHARE:
+            return stocks
+
+        codes = [s.code for s in stocks]
+
+        # 批量获取基本面
+        fundamentals = self.get_stock_fundamentals(codes)
+
+        # 逐个获取资金流向（有频率限制，只取前20只）
+        for stock in stocks[:20]:
+            fund_data = fundamentals.get(stock.code, {})
+            if fund_data:
+                stock.pe = fund_data.get("pe_ttm", fund_data.get("pe", stock.pe))
+                stock.pb = fund_data.get("pb", stock.pb)
+                stock.dividend_yield = fund_data.get("dv_ratio", stock.dividend_yield)
+                if fund_data.get("total_mv", 0) > 0:
+                    stock.market_cap = fund_data["total_mv"] / 1e4  # 万元转亿
+
+            # 资金流向
+            flow = self.get_fund_flow(stock.code)
+            if flow:
+                stock.main_fund_flow = flow.get("main_net", 0) / 1e4  # 转万元
+                stock.big_order_ratio = flow.get("big_order_pct", 0)
+
+        return stocks
+
 
 def calculate_similarity(df1: pd.DataFrame, df2: pd.DataFrame) -> float:
     """

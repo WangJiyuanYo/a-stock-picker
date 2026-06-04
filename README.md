@@ -1,13 +1,23 @@
 # 股票选股技能 (Stock Selection Skill)
 
-这是一个用于A股选股的 Hermes Agent 技能，支持两种选股策略。
+这是一个用于A股选股的技能，支持 Hermes Agent 和 Claude Code，提供散户和机构两套策略体系。
 
 ## 功能特性
 
+### 散户策略
 - **刀刀选股策略**：从强势板块中挑选走势相似的龙头股，适合短线交易
 - **梦圆选股策略**：根据美股前一交易日表现，在A股对应板块中选股
-- **仓位管理**：自动计算加仓点位和止损止盈价格
-- **实时数据**：使用新浪财经接口，国内无需翻墙
+
+### 机构策略
+- **价值投资策略**：基于PE/PB/ROE/股息率等基本面筛选低估值优质公司
+- **多因子量化策略**：质量+价值+动量三因子打分，机构最常用的量化选股框架
+- **资金流向策略**：跟踪主力资金净流入、北向资金、大单比例
+- **行业轮动策略**：基于经济周期（复苏/繁荣/滞涨/衰退）配置对应行业
+
+### 持仓管理
+- **仓位管理**：基于ATR波动率的仓位计算、分批建仓/减仓计划
+- **动态止盈止损**：阶梯止盈（涨10%/20%/30%分批卖出）、移动止损
+- **组合风险控制**：单票仓位上限、行业集中度限制、最大回撤控制
 
 ## 安装依赖
 
@@ -17,26 +27,73 @@ pip install -r requirements.txt
 
 ## 使用方法
 
-### 1. 作为 Hermes Agent 技能使用
+### 1. Claude Code 使用
 
-将 `SKILL.md` 文件放入 Hermes 的 skills 目录即可自动加载。
-
-当用户提到"选股"、"推荐股票"、"强势板块"等关键词时，Hermes 会自动加载此 skill。
-
-### 2. 作为Python脚本使用
-
-```python
-from stock_selector import StockSelector
-
-selector = StockSelector()
-
-# 获取股票列表后调用策略
-signals = selector.select_by_dao(stocks)
-for signal in signals:
-    print(f"{signal.stock.name}: 买入价{signal.buy_price}, 止损{signal.stop_loss}")
+在 Claude Code 中直接调用：
+```
+/stock-selection        # 散户策略（刀刀/梦圆）
+/institutional-strategy # 机构策略（价值/多因子/资金流向/行业轮动）
 ```
 
-### 3. 获取实时数据
+或描述需求：
+- "帮我选股" / "今天有什么强势板块" / "根据美股选A股"
+- "用价值投资策略选股" / "多因子选股" / "资金流入的股票"
+- "行业轮动" / "帮我管理仓位" / "分析组合风险"
+
+### 2. Hermes Agent 使用
+
+将 `SKILL.md`（散户策略）和 `SKILL_INST.md`（机构策略）放入 Hermes 的 skills 目录即可自动加载。
+
+### 3. 命令行使用
+
+```bash
+# 散户策略
+python run_skill.py dao          # 刀刀选股
+python run_skill.py mengyuan     # 梦圆选股
+
+# 机构策略
+python run_skill.py value        # 价值投资
+python run_skill.py multi_factor # 多因子量化
+python run_skill.py fund_flow    # 资金流向
+python run_skill.py sector_rotation # 行业轮动
+
+# 持仓管理
+python run_skill.py position     # 仓位管理
+python run_skill.py risk         # 风险分析
+
+# 交互式菜单
+python run_skill.py              # 显示完整菜单
+```
+
+### 4. 作为Python库使用
+
+```python
+from stock_selector import StockSelector, Stock
+from institutional_strategy import (
+    InstitutionalSelector, ValueSelector, MultiFactorSelector,
+    FundFlowSelector, SectorRotationSelector, EconomicCycle,
+    PositionManager, RiskManager,
+)
+
+# 散户策略
+selector = StockSelector()
+signals = selector.select_by_dao(stocks)
+
+# 机构策略
+inst = InstitutionalSelector()
+value_signals = inst.select_by_value(stocks)          # 价值投资
+mf_signals = inst.select_by_multi_factor(stocks)      # 多因子
+ff_signals = inst.select_by_fund_flow(stocks)          # 资金流向
+rot_signals = inst.select_by_sector_rotation(stocks, EconomicCycle.RECOVERY)  # 行业轮动
+
+# 仓位管理
+plan = PositionManager.create_build_plan(stock, total_position_pct=30)
+
+# 组合风险
+risk = RiskManager.calculate_portfolio_risk(positions)
+```
+
+### 5. 获取实时数据
 
 ```python
 from market_data import MarketDataFetcher
@@ -51,6 +108,12 @@ stocks = fetcher.get_sector_stocks("半导体")
 
 # 获取美股数据
 us_data = fetcher.get_us_market_data()
+
+# 机构级数据（需要akshare）
+fundamentals = fetcher.get_stock_fundamentals(["600519"])  # 基本面
+flow = fetcher.get_fund_flow("600519")                     # 资金流向
+north = fetcher.get_north_fund_flow()                      # 北向资金
+enriched = fetcher.enrich_stocks_with_fundamentals(stocks) # 批量补充数据
 ```
 
 ## 策略详解
@@ -84,19 +147,73 @@ us_data = fetcher.get_us_market_data()
 - 美股金融 → A股银行、券商、保险
 - 美股新能源 → A股光伏、锂电、风电
 
+---
+
+### 价值投资策略
+
+**选股条件**：PE<行业均值×0.8、PB<3、ROE>15%、股息率>2%、负债率<60%
+
+**评分体系（满分100）**：PE(30分) + PB(20分) + ROE(25分) + 股息率(15分) + 负债率(10分)
+
+**交易规则**：止损12%、止盈25%、分阶梯止盈(涨10%/20%/30%各卖一批)、单票最大25%、长线持有
+
+### 多因子量化策略
+
+**三因子模型**：质量(40%) + 价值(30%) + 动量(30%)
+- 质量：ROE + 净利润增长 + 资产负债率
+- 价值：PE + PB + 股息率
+- 动量：涨幅动量 + 主力资金 + 换手率
+
+**交易规则**：止损10%、止盈20%、评分≥80仓位15%、中线持有
+
+### 资金流向策略
+
+**评分体系**：主力净流入(40分) + 北向资金(30分) + 大单比例(30分)
+
+**交易规则**：止损7%、止盈12%、涨5%/10%/15%分批减仓、短线持有
+
+### 行业轮动策略
+
+**经济周期配置**：
+| 周期 | 优先行业 | 建议仓位 |
+|------|----------|----------|
+| 复苏期 | 汽车、房地产、家电、有色、建材 | 70% |
+| 繁荣期 | 半导体、计算机、新能源、军工、机械 | 80% |
+| 滞涨期 | 白酒、食品饮料、医药、公用事业、银行 | 50% |
+| 衰退期 | 银行、保险、电力、高速公路 | 30% |
+
+---
+
+### 持仓管理
+
+**ATR仓位计算**：基于海龟交易法则，用2倍ATR作为止损距离计算可买股数
+
+**分批建仓**：价格跌2%建50%、跌5%建30%、跌10%建20%
+
+**分阶梯止盈**：涨10%卖30%、涨20%卖30%、涨30%卖40%
+
+**组合风险约束**：单票≤25%、单行业≤35%、总仓位≤80%、最大回撤≤15%
+
 ## 文件结构
 
 ```
 stock-skills/
-├── SKILL.md            # Hermes Agent 技能定义（核心文件）
-├── README.md           # 说明文档
-├── requirements.txt    # Python依赖
-├── stock_selector.py   # 核心选股逻辑
-├── market_data.py      # 数据获取模块（新浪财经接口）
-├── run_skill.py        # 命令行入口
-├── demo.py             # 演示脚本
-├── test_selector.py    # 单元测试
-└── test_sina.py        # 新浪接口测试
+├── SKILL.md                     # Hermes Agent 散户策略技能定义
+├── SKILL_INST.md                # Hermes Agent 机构策略技能定义
+├── .claude/
+│   └── skills/
+│       ├── stock-selection.md         # Claude Code 散户策略技能
+│       └── institutional-strategy.md  # Claude Code 机构策略技能
+├── README.md                    # 说明文档
+├── requirements.txt             # Python依赖
+├── stock_selector.py            # 核心选股逻辑（数据模型+散户策略）
+├── institutional_strategy.py    # 机构策略模块（价值/多因子/资金流向/轮动+仓位管理+风险管理）
+├── market_data.py               # 数据获取模块（akshare+新浪财经）
+├── run_skill.py                 # 命令行入口（支持所有策略）
+├── demo.py                      # 演示脚本
+├── test_selector.py             # 散户策略单元测试
+├── test_institutional.py        # 机构策略单元测试
+└── test_sina.py                 # 新浪接口测试
 ```
 
 ## 数据源（国内可用，无需翻墙）
