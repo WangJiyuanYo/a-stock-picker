@@ -59,9 +59,21 @@ class TestStockSelector(unittest.TestCase):
             # 验证初始仓位20%
             self.assertEqual(signal.position_pct, 20)
 
-    def test_select_by_mengyuan(self):
-        """测试梦圆选股策略"""
-        signals = self.selector.select_by_mengyuan(self.test_stocks)
+    def test_select_by_mengyuan_with_us_surge(self):
+        """测试梦圆选股策略（美股大涨科技股 → A股供货商）"""
+        # 模拟美股科技巨头大涨
+        us_surge = {"NVDA": 5.2, "TSLA": 3.8, "AAPL": 2.5}
+
+        # 供货商股票池
+        supplier_stocks = [
+            Stock("002475", "立讯精密", 35.2, 4.8, 8000000, 8.5, 250, "消费电子"),
+            Stock("300308", "中际旭创", 85.5, 5.1, 1800000, 9.2, 350, "通信设备"),
+            Stock("300750", "宁德时代", 185, 5.5, 2000000, 7.8, 450, "锂电池"),
+            Stock("601689", "拓普集团", 68.3, 3.8, 1200000, 7.5, 280, "汽车零部件"),
+            Stock("600519", "贵州茅台", 1800, 0.5, 300000, 0.8, 2200, "白酒"),
+        ]
+
+        signals = self.selector.select_by_mengyuan(supplier_stocks, us_surge)
 
         # 应该有推荐信号
         self.assertTrue(len(signals) > 0)
@@ -72,6 +84,42 @@ class TestStockSelector(unittest.TestCase):
             # 验证止损止盈
             expected_stop_loss = round(signal.buy_price * 0.92, 2)
             self.assertAlmostEqual(signal.stop_loss, expected_stop_loss, places=2)
+            # 验证reason包含供货商信息
+            self.assertIn("供货", signal.reason)
+
+        # 贵州茅台不是任何美股科技巨头的供货商，不应出现
+        signal_codes = [s.stock.code for s in signals]
+        self.assertNotIn("600519", signal_codes)
+
+    def test_select_by_mengyuan_fallback(self):
+        """测试梦圆选股策略回退到板块映射模式"""
+        # 没有美股大涨数据时，应回退到板块映射
+        signals = self.selector.select_by_mengyuan(self.test_stocks)
+
+        # 应该有推荐信号（回退模式）
+        self.assertTrue(len(signals) > 0)
+        self.assertTrue(len(signals) <= 5)
+
+        for signal in signals:
+            self.assertEqual(signal.strategy, Strategy.MENGYUAN)
+
+    def test_get_supplier_codes(self):
+        """测试供货商映射"""
+        us_surge = {"NVDA": 5.2, "TSLA": 3.8, "AAPL": 2.5}
+        supplier_map = self.selector.get_supplier_codes(us_surge)
+
+        # 应该有供货商
+        self.assertTrue(len(supplier_map) > 0)
+
+        # 立讯精密是苹果和英伟达的供货商
+        self.assertIn("002475", supplier_map)
+        # 宁德时代是特斯拉的供货商
+        self.assertIn("300750", supplier_map)
+
+        # 涨幅不足2%的不应出现
+        us_surge_low = {"NVDA": 1.0}
+        supplier_map_low = self.selector.get_supplier_codes(us_surge_low)
+        self.assertEqual(len(supplier_map_low), 0)
 
     def test_calculate_position(self):
         """测试仓位计算"""

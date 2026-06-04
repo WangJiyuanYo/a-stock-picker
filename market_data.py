@@ -290,6 +290,54 @@ class MarketDataFetcher:
         self._cache_time[cache_key] = datetime.now()
         return us_sectors
 
+    def get_us_tech_stocks_performance(self) -> Dict[str, float]:
+        """
+        获取美股科技巨头个股表现
+        用于梦圆策略：筛选大涨的美股科技股 → 找A股供货商
+        返回: {股票代码: 涨跌幅%}，如 {"NVDA": 5.2, "AAPL": 2.1}
+        """
+        cache_key = "us_tech_stocks"
+        if self._is_cache_valid(cache_key):
+            return self._cache[cache_key]
+
+        # 主要科技巨头及其新浪代码
+        tech_stocks = {
+            "AAPL": "gb_aapl",
+            "NVDA": "gb_nvda",
+            "MSFT": "gb_msft",
+            "TSLA": "gb_tsla",
+            "AMD": "gb_amd",
+            "AVGO": "gb_avgo",
+            "QCOM": "gb_qcom",
+            "META": "gb_meta",
+            "AMZN": "gb_amzn",
+            "GOOGL": "gb_googl",
+        }
+
+        headers = {"Referer": "http://finance.sina.com.cn"}
+        results = {}
+
+        for code, sina_code in tech_stocks.items():
+            try:
+                url = f"http://hq.sinajs.cn/list={sina_code}"
+                resp = requests.get(url, headers=headers, timeout=10)
+                resp.encoding = "gbk"
+                match = re.search(r'"([^"]+)"', resp.text)
+                if match:
+                    fields = match.group(1).split(",")
+                    if len(fields) > 27:
+                        price = float(fields[1])
+                        pre_close = float(fields[27])
+                        if pre_close > 0:
+                            change_pct = round((price - pre_close) / pre_close * 100, 2)
+                            results[code] = change_pct
+            except Exception as e:
+                print(f"获取{code}({sina_code})数据失败: {e}")
+
+        self._cache[cache_key] = results
+        self._cache_time[cache_key] = datetime.now()
+        return results
+
     def get_us_market_data_alternative(self) -> Dict[str, float]:
         """
         备选方案：通过国内财经网站获取美股板块数据

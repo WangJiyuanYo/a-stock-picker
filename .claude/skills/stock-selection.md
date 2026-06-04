@@ -33,19 +33,24 @@ df = ak.stock_board_industry_name_em()
 strong_sectors = df[df["涨跌幅"] >= 3.0]
 ```
 
-### 2. 获取美股数据（梦圆选股）
+### 2. 获取美股科技巨头数据（梦圆选股）
 
-使用新浪财经接口获取美股指数：
+使用新浪财经接口获取美股科技巨头个股行情：
 ```python
 import requests
-url = "http://hq.sinajs.cn/list=gb_$ixic"  # 纳斯达克
-resp = requests.get(url, headers={"Referer": "http://finance.sina.com.cn"}, timeout=10)
+# 获取英伟达、苹果、特斯拉等科技巨头
+stocks = {"NVDA": "gb_nvda", "AAPL": "gb_aapl", "TSLA": "gb_tsla"}
+for code, sina in stocks.items():
+    url = f"http://hq.sinajs.cn/list={sina}"
+    resp = requests.get(url, headers={"Referer": "http://finance.sina.com.cn"}, timeout=10)
+    # 解析涨跌幅：(price - pre_close) / pre_close * 100
 ```
 
-对应关系：
-- 纳斯达克 → A股半导体、软件、人工智能
-- 道琼斯 → A股工业、军工
-- 标普500 → A股金融
+筛选大涨（≥2%）的科技巨头，然后根据供货商映射找A股对应标的：
+- 苹果 → 立讯精密、歌尔股份、蓝思科技
+- 英伟达 → 中际旭创、工业富联、沪电股份
+- 特斯拉 → 宁德时代、拓普集团、德赛西威
+- 博通 → 中际旭创、亨通光电
 
 ### 3. 获取个股实时行情
 

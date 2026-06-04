@@ -21,6 +21,107 @@ class Strategy(Enum):
     NANSHEN = "nanshen"  # 楠神策略（群友推票跟随）
 
 
+# 美股科技巨头 → A股供货商映射
+# 用于梦圆策略：美股大涨科技股 → A股供货商
+US_TECH_SUPPLIERS = {
+    "AAPL": {
+        "name": "苹果",
+        "sina_code": "gb_aapl",
+        "suppliers": [
+            ("002475", "立讯精密", "消费电子", "精密组装、连接器"),
+            ("002241", "歌尔股份", "消费电子", "声学器件"),
+            ("300433", "蓝思科技", "消费电子", "玻璃盖板"),
+            ("002938", "鹏鼎控股", "消费电子", "PCB板"),
+            ("600584", "长电科技", "半导体", "封测"),
+            ("002036", "联创电子", "消费电子", "摄像头模组"),
+        ],
+    },
+    "NVDA": {
+        "name": "英伟达",
+        "sina_code": "gb_nvda",
+        "suppliers": [
+            ("603083", "剑桥科技", "通信设备", "光模块"),
+            ("300308", "中际旭创", "通信设备", "800G光模块"),
+            ("601138", "工业富联", "消费电子", "AI服务器代工"),
+            ("002463", "沪电股份", "消费电子", "高端PCB"),
+            ("688256", "寒武纪", "半导体", "AI芯片（竞合）"),
+            ("600584", "长电科技", "半导体", "先进封装"),
+        ],
+    },
+    "MSFT": {
+        "name": "微软",
+        "sina_code": "gb_msft",
+        "suppliers": [
+            ("601138", "工业富联", "消费电子", "服务器代工"),
+            ("300136", "信维通信", "通信设备", "天线"),
+            ("002463", "沪电股份", "消费电子", "服务器PCB"),
+        ],
+    },
+    "TSLA": {
+        "name": "特斯拉",
+        "sina_code": "gb_tsla",
+        "suppliers": [
+            ("300750", "宁德时代", "锂电池", "动力电池"),
+            ("002594", "比亚迪", "新能源车", "电池（竞合）"),
+            ("601689", "拓普集团", "汽车零部件", "底盘、内饰"),
+            ("002920", "德赛西威", "汽车零部件", "智能驾驶域控"),
+            ("300124", "汇川技术", "电气设备", "电驱系统"),
+            ("002050", "三花智控", "汽车零部件", "热管理"),
+        ],
+    },
+    "AMD": {
+        "name": "AMD",
+        "sina_code": "gb_amd",
+        "suppliers": [
+            ("600584", "长电科技", "半导体", "封测"),
+            ("002156", "通富微电", "半导体", "封测"),
+            ("002185", "华天科技", "半导体", "封测"),
+        ],
+    },
+    "AVGO": {
+        "name": "博通",
+        "sina_code": "gb_avgo",
+        "suppliers": [
+            ("300308", "中际旭创", "通信设备", "光模块"),
+            ("600487", "亨通光电", "通信设备", "光纤光缆"),
+            ("002281", "光迅科技", "通信设备", "光器件"),
+        ],
+    },
+    "QCOM": {
+        "name": "高通",
+        "sina_code": "gb_qcom",
+        "suppliers": [
+            ("002600", "领益智造", "消费电子", "精密结构件"),
+            ("002475", "立讯精密", "消费电子", "模组"),
+        ],
+    },
+    "META": {
+        "name": "Meta",
+        "sina_code": "gb_meta",
+        "suppliers": [
+            ("300136", "信维通信", "通信设备", "VR/AR天线"),
+            ("002241", "歌尔股份", "消费电子", "VR整机代工"),
+            ("002475", "立讯精密", "消费电子", "VR/AR组件"),
+        ],
+    },
+    "AMZN": {
+        "name": "亚马逊",
+        "sina_code": "gb_amzn",
+        "suppliers": [
+            ("601138", "工业富联", "消费电子", "服务器、云计算硬件"),
+        ],
+    },
+    "GOOGL": {
+        "name": "谷歌",
+        "sina_code": "gb_googl",
+        "suppliers": [
+            ("601138", "工业富联", "消费电子", "服务器"),
+            ("300308", "中际旭创", "通信设备", "光模块"),
+        ],
+    },
+}
+
+
 @dataclass
 class Stock:
     """股票数据结构"""
@@ -32,6 +133,7 @@ class Stock:
     turnover_rate: float
     market_cap: float
     sector: str
+    supplier_of: str = ""  # 美股供货商关系（如 "NVDA" 表示是英伟达供货商）
     # 机构级扩展字段（基本面）
     pe: float = 0.0  # 市盈率
     pb: float = 0.0  # 市净率
@@ -318,30 +420,105 @@ class StockSelector:
 
         return signals[:5]  # 最多推荐5只
 
-    def select_by_mengyuan(self, stocks: List[Stock]) -> List[TradingSignal]:
+    def get_supplier_codes(self, us_surge_stocks: Dict[str, float]) -> Dict[str, List[Dict]]:
         """
-        梦圆选股策略
-        根据美股走势选择A股板块
+        根据美股大涨科技股，获取对应的A股供货商列表
+        us_surge_stocks: {美股代码: 涨幅%}，如 {"NVDA": 5.2, "TSLA": 3.8}
+        返回: {A股代码: [{us_code, us_name, sector, supply_desc}]}
         """
-        # 获取美股板块表现
-        us_sectors = self.get_us_sectors()
+        supplier_map = {}  # A股代码 → 供货关系列表
 
-        # 映射到A股板块
-        target_sectors = self.map_us_to_a_sectors(us_sectors)
+        for us_code, change_pct in us_surge_stocks.items():
+            if change_pct < 2.0:  # 涨幅不足2%不算大涨
+                continue
+            if us_code not in US_TECH_SUPPLIERS:
+                continue
 
-        # 筛选目标板块中的股票
-        target_stocks = [
-            s for s in stocks
-            if s.sector in target_sectors
-            and s.change_pct > 0
-            and s.market_cap > 100
-        ]
+            us_info = US_TECH_SUPPLIERS[us_code]
+            for code, name, sector, desc in us_info["suppliers"]:
+                if code not in supplier_map:
+                    supplier_map[code] = []
+                supplier_map[code].append({
+                    "us_code": us_code,
+                    "us_name": us_info["name"],
+                    "us_change": change_pct,
+                    "sector": sector,
+                    "supply_desc": desc,
+                })
 
-        # 按涨幅排序
-        target_stocks.sort(key=lambda x: x.change_pct, reverse=True)
+        return supplier_map
+
+    def select_by_mengyuan(
+        self,
+        stocks: List[Stock],
+        us_surge_stocks: Dict[str, float] = None,
+    ) -> List[TradingSignal]:
+        """
+        梦圆选股策略（美股大涨科技股 → A股供货商）
+        us_surge_stocks: {美股代码: 涨幅%}，如 {"NVDA": 5.2, "TSLA": 3.8}
+        """
+        if us_surge_stocks is None:
+            us_surge_stocks = {}
+
+        # 获取大涨美股对应的A股供货商映射
+        supplier_map = self.get_supplier_codes(us_surge_stocks)
+
+        # 如果没有提供美股数据或没有匹配的供货商，回退到板块映射模式
+        if not supplier_map:
+            us_sectors = self.get_us_sectors()
+            target_sectors = self.map_us_to_a_sectors(us_sectors)
+            target_stocks = [
+                s for s in stocks
+                if s.sector in target_sectors
+                and s.change_pct > 0
+                and s.market_cap > 100
+            ]
+            target_stocks.sort(key=lambda x: x.change_pct, reverse=True)
+
+            signals = []
+            for stock in target_stocks[:5]:
+                signal = TradingSignal(
+                    stock=stock,
+                    strategy=Strategy.MENGYUAN,
+                    buy_price=stock.price,
+                    stop_loss=round(stock.price * 0.92, 2),
+                    take_profit=round(stock.price * 1.15, 2),
+                    position_pct=20,
+                    reason=f"美股联动板块{stock.sector}，涨幅{stock.change_pct}%",
+                )
+                signals.append(signal)
+            return signals
+
+        # 供货商模式：从stocks中匹配供货商
+        stock_by_code = {s.code: s for s in stocks}
+        matched_stocks = []
+
+        for code, relations in supplier_map.items():
+            if code in stock_by_code:
+                stock = stock_by_code[code]
+                # 标记供货关系
+                stock.supplier_of = relations[0]["us_code"]
+                matched_stocks.append((stock, relations))
+
+        # 按美股涨幅加权排序（关联的美股涨得越多，排名越靠前）
+        def sort_key(item):
+            stock, relations = item
+            max_us_change = max(r["us_change"] for r in relations)
+            return max_us_change
+
+        matched_stocks.sort(key=sort_key, reverse=True)
 
         signals = []
-        for stock in target_stocks[:5]:
+        for stock, relations in matched_stocks[:5]:
+            # 构建供货关系描述
+            us_names = []
+            for r in relations:
+                us_names.append(f"{r['us_name']}(+{r['us_change']:.1f}%)")
+            us_desc = "、".join(us_names[:2])  # 最多显示2个美股客户
+
+            supply_descs = list(set(r["supply_desc"] for r in relations))
+            supply_desc = "、".join(supply_descs[:2])
+
             signal = TradingSignal(
                 stock=stock,
                 strategy=Strategy.MENGYUAN,
@@ -349,7 +526,7 @@ class StockSelector:
                 stop_loss=round(stock.price * 0.92, 2),
                 take_profit=round(stock.price * 1.15, 2),
                 position_pct=20,
-                reason=f"美股联动板块{stock.sector}，涨幅{stock.change_pct}%",
+                reason=f"美股大涨供货商｜{us_desc}供应商，供货{supply_desc}，A股涨幅{stock.change_pct}%",
             )
             signals.append(signal)
 
@@ -519,7 +696,7 @@ def main():
     """主函数示例"""
     selector = StockSelector()
 
-    # 示例股票数据
+    # 示例股票数据（包含美股供货商）
     sample_stocks = [
         Stock("000001", "平安银行", 12.5, 2.3, 50000000, 5.2, 200, "银行"),
         Stock("600519", "贵州茅台", 1800, 1.5, 300000, 0.8, 2200, "白酒"),
@@ -527,6 +704,10 @@ def main():
         Stock("300750", "宁德时代", 185, 3.2, 2000000, 6.1, 450, "锂电池"),
         Stock("688981", "中芯集成", 45.6, 6.5, 1500000, 12.3, 180, "半导体"),
         Stock("300059", "东方财富", 18.2, 2.8, 12000000, 9.5, 300, "券商"),
+        Stock("300308", "中际旭创", 85.5, 5.1, 1800000, 9.2, 350, "通信设备"),
+        Stock("601689", "拓普集团", 68.3, 3.8, 1200000, 7.5, 280, "汽车零部件"),
+        Stock("002241", "歌尔股份", 22.5, 2.6, 3000000, 6.8, 150, "消费电子"),
+        Stock("600584", "长电科技", 28.8, 4.2, 2500000, 8.1, 200, "半导体"),
     ]
 
     print("=" * 50)
@@ -537,9 +718,11 @@ def main():
         print(format_signal(signal))
 
     print("=" * 50)
-    print("梦圆选股策略推荐")
+    print("梦圆选股策略推荐（美股大涨科技股→A股供货商）")
     print("=" * 50)
-    mengyuan_signals = selector.select_by_mengyuan(sample_stocks)
+    # 模拟美股科技巨头大涨
+    us_surge = {"NVDA": 5.2, "TSLA": 3.8, "AAPL": 2.5}
+    mengyuan_signals = selector.select_by_mengyuan(sample_stocks, us_surge)
     for signal in mengyuan_signals:
         print(format_signal(signal))
 

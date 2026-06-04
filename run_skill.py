@@ -121,38 +121,91 @@ class StockSelectionSkill:
             print(format_signal(signal))
 
     def _run_mengyuan_strategy(self):
-        """运行梦圆选股策略"""
+        """运行梦圆选股策略（美股大涨科技股 → A股供货商）"""
         print("\n" + "=" * 60)
         print("       梦圆选股策略执行中...")
+        print("       美股大涨科技股 → A股供货商")
         print("=" * 60)
 
-        # 获取美股数据
-        us_data = self.fetcher.get_us_market_data()
-        if not us_data:
-            print("获取美股数据失败")
-            return
+        # 获取美股科技巨头个股表现
+        us_tech = self.fetcher.get_us_tech_stocks_performance()
+        if not us_tech:
+            print("获取美股科技股数据失败，尝试使用板块数据...")
+            us_data = self.fetcher.get_us_market_data()
+            if not us_data:
+                print("获取美股数据失败")
+                return
+            print("\n美股前一交易日板块表现:")
+            for name, change in us_data.items():
+                status = "↑" if change > 0 else "↓"
+                print(f"  {status} {name}: {change:+.2f}%")
+            us_surge_stocks = {}
+        else:
+            print("\n美股科技巨头前一交易日表现:")
+            for code, change in sorted(us_tech.items(), key=lambda x: x[1], reverse=True):
+                status = "↑" if change > 0 else "↓"
+                print(f"  {status} {code}: {change:+.2f}%")
 
-        print("\n美股前一交易日表现:")
-        for name, change in us_data.items():
-            status = "↑" if change > 0 else "↓"
-            print(f"  {status} {name}: {change:+.2f}%")
+            # 筛选大涨（≥2%）的科技股
+            us_surge_stocks = {code: chg for code, chg in us_tech.items() if chg >= 2.0}
 
-        # 映射到A股板块
-        target_sectors = self.selector.map_us_to_a_sectors(us_data)
-        print(f"\n对应的A股板块: {', '.join(target_sectors)}")
+            if not us_surge_stocks:
+                print("\n没有涨幅超过2%的美股科技巨头")
+                print("回退到板块映射模式...")
+                us_surge_stocks = {}
+            else:
+                print(f"\n大涨的美股科技股 (≥2%):")
+                for code, chg in sorted(us_surge_stocks.items(), key=lambda x: x[1], reverse=True):
+                    from stock_selector import US_TECH_SUPPLIERS
+                    name = US_TECH_SUPPLIERS.get(code, {}).get("name", code)
+                    print(f"  [大涨] {name}({code}): +{chg:.2f}%")
 
-        # 获取A股数据
-        all_stocks = []
-        for sector_name in target_sectors[:3]:  # 只取前3个板块
-            stocks = self.fetcher.get_sector_stocks(sector_name)
-            all_stocks.extend(stocks)
+        # 获取供货商代码列表
+        from stock_selector import US_TECH_SUPPLIERS
+        supplier_map = self.selector.get_supplier_codes(us_surge_stocks)
 
-        if not all_stocks:
-            print("获取A股数据失败")
-            return
+        if supplier_map:
+            # 直接获取供货商股票的实时行情
+            supplier_codes = list(supplier_map.keys())
+            all_stocks = []
+            for code in supplier_codes:
+                quote = self.fetcher.get_realtime_quote(code)
+                if quote:
+                    # 找到对应的板块信息
+                    relations = supplier_map[code]
+                    sector = relations[0]["sector"] if relations else "未知"
+                    stock = Stock(
+                        code=code,
+                        name=quote.get("name", code),
+                        price=quote.get("price", 0),
+                        change_pct=quote.get("change_pct", 0),
+                        volume=quote.get("volume", 0),
+                        turnover_rate=0,
+                        market_cap=0,
+                        sector=sector,
+                    )
+                    all_stocks.append(stock)
+
+            if not all_stocks:
+                print("获取供货商股票数据失败")
+                return
+
+            print(f"\n已获取 {len(all_stocks)} 只A股供货商数据")
+        else:
+            # 回退到板块模式
+            us_data = self.fetcher.get_us_market_data() if not us_tech else {}
+            target_sectors = self.selector.map_us_to_a_sectors(us_data) if us_data else []
+            all_stocks = []
+            for sector_name in target_sectors[:3]:
+                stocks = self.fetcher.get_sector_stocks(sector_name)
+                all_stocks.extend(stocks)
+
+            if not all_stocks:
+                print("获取A股数据失败")
+                return
 
         # 执行选股
-        signals = self.selector.select_by_mengyuan(all_stocks)
+        signals = self.selector.select_by_mengyuan(all_stocks, us_surge_stocks)
 
         print(f"\n梦圆选股推荐 ({len(signals)}只):")
         print("-" * 60)
