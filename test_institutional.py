@@ -15,6 +15,7 @@ from institutional_strategy import (
     PositionManager,
     RiskManager,
     InstitutionalSelector,
+    NanshenStrategy,
 )
 
 
@@ -426,6 +427,140 @@ class TestInstitutionalSelector(unittest.TestCase):
         ]
         risk = selector.analyze_portfolio_risk(positions)
         self.assertIsInstance(risk, RiskMetrics)
+
+
+class TestNanshenStrategy(unittest.TestCase):
+    """楠神策略测试"""
+
+    def test_on_tip_received_success(self):
+        """测试群友推荐建底仓"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        result = nanshen.on_tip_received("600519", "贵州茅台", 1800, "大佬张", "业绩好")
+        self.assertTrue(result["success"])
+        self.assertIn("600519", nanshen.positions)
+        self.assertEqual(nanshen.positions["600519"].total_shares, 100)
+        self.assertEqual(nanshen.positions["600519"].current_stage, "base")
+
+    def test_on_tip_received_duplicate(self):
+        """测试重复推荐不建仓"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 1800, "大佬张")
+        result = nanshen.on_tip_received("600519", "贵州茅台", 1800, "大佬李")
+        self.assertFalse(result["success"])
+        self.assertIn("已在跟踪", result["message"])
+
+    def test_on_tip_received_max_track(self):
+        """测试跟踪数量上限"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        for i in range(5):
+            nanshen.on_tip_received(f"00000{i}", f"股票{i}", 10, "群友")
+        result = nanshen.on_tip_received("000006", "新股", 10, "群友")
+        self.assertFalse(result["success"])
+        self.assertIn("已满", result["message"])
+
+    def test_on_tip_received_limit_up(self):
+        """测试涨停标记待买入"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        result = nanshen.on_tip_received("600519", "贵州茅台", 1800, "大佬张", is_limit_up=True)
+        self.assertFalse(result["success"])
+        self.assertIn("待买入", result["message"])
+        self.assertEqual(nanshen.positions["600519"].current_stage, "pending")
+
+    def test_check_actions_add_position_at_minus_5(self):
+        """测试跌5%触发第1次加仓"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 100, "大佬张")
+        # 模拟2天后跌5%
+        pos = nanshen.positions["600519"]
+        from datetime import datetime, timedelta
+        pos.last_add_time = datetime.now() - timedelta(days=3)
+        result = nanshen.check_actions("600519", 95.0)
+        self.assertEqual(result["action"], "add_position")
+        self.assertEqual(pos.total_shares, 300)  # 1手+2手
+        self.assertEqual(pos.build_count, 1)
+
+    def test_check_actions_stop_loss_at_minus_12(self):
+        """测试跌12%触发止损"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 100, "大佬张")
+        result = nanshen.check_actions("600519", 87.0)  # 跌13%
+        self.assertEqual(result["action"], "stop_loss")
+        self.assertEqual(nanshen.positions["600519"].current_stage, "closed")
+
+    def test_check_actions_take_profit_at_plus_10(self):
+        """测试涨10%触发第1档止盈"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 100, "大佬张")
+        result = nanshen.check_actions("600519", 110.0)
+        # 100股 * 1/3 = 33股, 取整100, 卖出>=总持仓, 触发清仓
+        self.assertEqual(result["action"], "take_profit")
+        self.assertEqual(nanshen.positions["600519"].current_stage, "closed")
+
+    def test_check_actions_take_profit_full_at_plus_30(self):
+        """测试涨30%触发清仓止盈"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 100, "大佬张")
+        result = nanshen.check_actions("600519", 130.0)
+        self.assertEqual(result["action"], "take_profit")
+        self.assertEqual(nanshen.positions["600519"].current_stage, "closed")
+
+    def test_check_actions_hold(self):
+        """测试小幅波动保持持有"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 100, "大佬张")
+        result = nanshen.check_actions("600519", 102.0)
+        self.assertEqual(result["action"], "hold")
+
+    def test_trailing_stop(self):
+        """测试移动止损"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 80, "大佬张")
+        pos = nanshen.positions["600519"]
+        # 模拟加仓到6手
+        pos.total_shares = 600
+        pos.avg_cost = 80
+        pos.build_count = 2
+        pos.current_stage = "add2"
+        pos.take_profit_sold = 3  # 跳过止盈检查
+        pos.highest_price = 120  # 最高价120
+        # 当前109, avg_cost=80 → pnl=36.25% (>15%激活移动止损)
+        # 最高120, 回撤8%=110.4, 109<110.4 → 触发
+        result = nanshen.check_actions("600519", 109.0)
+        self.assertEqual(result["action"], "trailing_stop")
+
+    def test_get_all_status(self):
+        """测试获取所有持仓状态"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 100, "大佬张")
+        nanshen.on_tip_received("000001", "平安银行", 10, "群友A")
+        positions = nanshen.get_all_status()
+        self.assertEqual(len(positions), 2)
+
+    def test_get_summary(self):
+        """测试策略总览"""
+        nanshen = NanshenStrategy(total_capital=1000000)
+        nanshen.on_tip_received("600519", "贵州茅台", 100, "大佬张")
+        summary = nanshen.get_summary()
+        self.assertEqual(summary["active_count"], 1)
+        self.assertEqual(summary["max_track"], 5)
+
+    def test_format_nanshen_position(self):
+        """测试楠神持仓格式化"""
+        from stock_selector import format_nanshen_position, NanshenPosition
+        from datetime import datetime
+        pos = NanshenPosition(
+            stock_code="600519", stock_name="贵州茅台",
+            entry_price=100, avg_cost=100, total_shares=100,
+            current_stage="base", build_count=0,
+            last_add_time=datetime.now(), highest_price=100,
+            entry_time=datetime.now(), tipper="大佬张",
+            current_price=105, pnl_pct=5.0, holding_days=3,
+            next_action="持有观察",
+        )
+        output = format_nanshen_position(pos)
+        self.assertIn("贵州茅台", output)
+        self.assertIn("大佬张", output)
+        self.assertIn("+5.00%", output)
 
 
 class TestFormatFunctions(unittest.TestCase):

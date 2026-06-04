@@ -14,6 +14,9 @@
 - **资金流向策略**：跟踪主力资金净流入、北向资金、大单比例
 - **行业轮动策略**：基于经济周期（复苏/繁荣/滞涨/衰退）配置对应行业
 
+### 社交策略
+- **楠神策略**：群友推荐股票后跟一手底仓，金字塔加仓、阶梯止盈、移动止损自动执行
+
 ### 持仓管理
 - **仓位管理**：基于ATR波动率的仓位计算、分批建仓/减仓计划
 - **动态止盈止损**：阶梯止盈（涨10%/20%/30%分批卖出）、移动止损
@@ -60,6 +63,7 @@ python run_skill.py sector_rotation # 行业轮动
 # 持仓管理
 python run_skill.py position     # 仓位管理
 python run_skill.py risk         # 风险分析
+python run_skill.py nanshen      # 楠神策略
 
 # 交互式菜单
 python run_skill.py              # 显示完整菜单
@@ -72,7 +76,7 @@ from stock_selector import StockSelector, Stock
 from institutional_strategy import (
     InstitutionalSelector, ValueSelector, MultiFactorSelector,
     FundFlowSelector, SectorRotationSelector, EconomicCycle,
-    PositionManager, RiskManager,
+    PositionManager, RiskManager, NanshenStrategy,
 )
 
 # 散户策略
@@ -88,6 +92,11 @@ rot_signals = inst.select_by_sector_rotation(stocks, EconomicCycle.RECOVERY)  # 
 
 # 仓位管理
 plan = PositionManager.create_build_plan(stock, total_position_pct=30)
+
+# 楠神策略
+nanshen = NanshenStrategy(total_capital=1000000)
+result = nanshen.on_tip_received("600519", "贵州茅台", 1800, "大佬张", "业绩好")
+result = nanshen.check_actions("600519", 1700)  # 检查下一步操作
 
 # 组合风险
 risk = RiskManager.calculate_portfolio_risk(positions)
@@ -184,6 +193,22 @@ enriched = fetcher.enrich_stocks_with_fundamentals(stocks) # 批量补充数据
 
 ---
 
+### 楠神策略（群友推票跟随）
+
+**核心逻辑**：群友推荐 → 买1手底仓 → 按规则自动执行
+
+**金字塔加仓**：底仓1手 → 跌5%加2手 → 跌10%加3手 → 跌18%加4手（满仓10手）
+
+**止损规则**：持仓成本跌12%清仓 / 单票亏损超总资金3%清仓 / 持有30天未盈利清仓
+
+**移动止盈**：涨幅超15%后启动，最高价回撤8%清仓
+
+**分阶梯止盈**：涨10%卖1/3 → 涨20%卖1/3 → 涨30%清仓
+
+**持仓限制**：同时跟踪5只，单只最大10手
+
+---
+
 ### 持仓管理
 
 **ATR仓位计算**：基于海龟交易法则，用2倍ATR作为止损距离计算可买股数
@@ -200,10 +225,12 @@ enriched = fetcher.enrich_stocks_with_fundamentals(stocks) # 批量补充数据
 stock-skills/
 ├── SKILL.md                     # Hermes Agent 散户策略技能定义
 ├── SKILL_INST.md                # Hermes Agent 机构策略技能定义
+├── SKILL_NANSHEN.md             # Hermes Agent 楠神策略技能定义
 ├── .claude/
 │   └── skills/
 │       ├── stock-selection.md         # Claude Code 散户策略技能
-│       └── institutional-strategy.md  # Claude Code 机构策略技能
+│       ├── institutional-strategy.md  # Claude Code 机构策略技能
+│       └── nanshen-strategy.md        # Claude Code 楠神策略技能
 ├── README.md                    # 说明文档
 ├── requirements.txt             # Python依赖
 ├── stock_selector.py            # 核心选股逻辑（数据模型+散户策略）

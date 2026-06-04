@@ -16,8 +16,9 @@ from stock_selector import (
 from market_data import MarketDataFetcher
 from institutional_strategy import (
     InstitutionalSelector, PositionManager, RiskManager,
-    EconomicCycle, CYCLE_SECTOR_MAPPING, format_cycle_analysis,
+    NanshenStrategy, EconomicCycle, CYCLE_SECTOR_MAPPING, format_cycle_analysis,
 )
+from stock_selector import format_nanshen_position
 
 
 class StockSelectionSkill:
@@ -47,12 +48,14 @@ class StockSelectionSkill:
             print("5. 多因子量化策略 - 质量+价值+动量")
             print("6. 资金流向策略 - 跟踪主力资金")
             print("7. 行业轮动策略 - 经济周期配置")
+            print("--- 社交策略 ---")
+            print("8. 楠神策略 - 群友推票跟一手")
             print("--- 持仓管理 ---")
-            print("8. 仓位管理 - 建仓/减仓计划")
-            print("9. 组合风险分析")
+            print("9. 仓位管理 - 建仓/减仓计划")
+            print("10. 组合风险分析")
             print("0. 退出")
 
-            choice = input("\n请输入选项 (0-9): ").strip()
+            choice = input("\n请输入选项 (0-10): ").strip()
 
             if choice == "0":
                 print("\n感谢使用，再见！")
@@ -72,8 +75,10 @@ class StockSelectionSkill:
             elif choice == "7":
                 self._run_sector_rotation()
             elif choice == "8":
-                self._run_position_manager()
+                self._run_nanshen_strategy()
             elif choice == "9":
+                self._run_position_manager()
+            elif choice == "10":
                 self._run_risk_analysis()
             else:
                 print("无效选项，请重新输入")
@@ -420,6 +425,69 @@ class StockSelectionSkill:
         risk = RiskManager.calculate_portfolio_risk(positions)
         print(format_risk_metrics(risk))
 
+    def _run_nanshen_strategy(self):
+        """运行楠神策略"""
+        print("\n" + "=" * 60)
+        print("       楠神策略 - 群友推票跟一手")
+        print("=" * 60)
+
+        nanshen = NanshenStrategy(total_capital=1000000)
+
+        while True:
+            summary = nanshen.get_summary()
+            print(f"\n📊 当前跟踪: {summary['active_count']}/{summary['max_track']}只")
+            if summary['active_count'] > 0:
+                print(f"   总投入: {summary['total_invested']:.0f}元 | 浮动盈亏: {summary['total_pnl']:.0f}元")
+
+            print("\n操作:")
+            print("1. 群友推荐 → 建底仓")
+            print("2. 查看所有持仓状态")
+            print("3. 模拟价格变动（检查操作）")
+            print("0. 返回")
+
+            sub = input("\n请选择: ").strip()
+
+            if sub == "0":
+                break
+            elif sub == "1":
+                code = input("股票代码: ").strip()
+                if not code:
+                    continue
+                name = input("股票名称: ").strip() or code
+                price = input("当前价格: ").strip()
+                if not price:
+                    continue
+                price = float(price)
+                tipper = input("群友昵称: ").strip() or "匿名"
+                reason = input("推荐理由(可选): ").strip()
+
+                result = nanshen.on_tip_received(
+                    stock_code=code, stock_name=name,
+                    current_price=price, tipper=tipper, reason=reason,
+                )
+                print(f"\n{result['message']}")
+
+            elif sub == "2":
+                positions = nanshen.get_all_status()
+                if not positions:
+                    print("\n暂无跟踪持仓")
+                else:
+                    print(f"\n{'='*50}")
+                    print(f"楠神策略持仓总览")
+                    print(f"{'='*50}")
+                    for pos in positions:
+                        print(format_nanshen_position(pos))
+
+            elif sub == "3":
+                code = input("输入股票代码: ").strip()
+                price = input("输入最新价格: ").strip()
+                if not code or not price:
+                    continue
+                result = nanshen.check_actions(code, float(price))
+                print(f"\n{result['message']}")
+                if result.get("position"):
+                    print(format_nanshen_position(result["position"]))
+
     def run_single_strategy(self, strategy: str):
         """运行单个策略"""
         strategy_map = {
@@ -429,6 +497,7 @@ class StockSelectionSkill:
             "multi_factor": self._run_multifactor_strategy,
             "fund_flow": self._run_fundflow_strategy,
             "sector_rotation": self._run_sector_rotation,
+            "nanshen": self._run_nanshen_strategy,
             "position": self._run_position_manager,
             "risk": self._run_risk_analysis,
         }
@@ -446,10 +515,11 @@ def main():
         "strategy",
         nargs="?",
         choices=["dao", "mengyuan", "value", "multi_factor", "fund_flow",
-                 "sector_rotation", "position", "risk"],
+                 "sector_rotation", "nanshen", "position", "risk"],
         help="策略: dao=刀刀, mengyuan=梦圆, value=价值投资, "
              "multi_factor=多因子, fund_flow=资金流向, "
-             "sector_rotation=行业轮动, position=仓位管理, risk=风险分析",
+             "sector_rotation=行业轮动, nanshen=楠神策略, "
+             "position=仓位管理, risk=风险分析",
     )
     parser.add_argument(
         "--interactive", "-i",

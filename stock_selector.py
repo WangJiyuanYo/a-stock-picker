@@ -18,6 +18,7 @@ class Strategy(Enum):
     MULTI_FACTOR = "multi_factor"  # 多因子量化策略
     FUND_FLOW = "fund_flow"  # 资金流向策略
     SECTOR_ROTATION = "sector_rotation"  # 行业轮动策略
+    NANSHEN = "nanshen"  # 楠神策略（群友推票跟随）
 
 
 @dataclass
@@ -129,6 +130,63 @@ class RiskMetrics:
             self.sector_exposure = {}
         if self.correlation_matrix is None:
             self.correlation_matrix = {}
+
+
+# ============================================================
+# 楠神策略数据模型
+# ============================================================
+
+# 楠神持仓阶段
+NANSHEN_STAGES = {
+    "pending": "等待买入（涨停等原因）",
+    "base": "底仓（1手）",
+    "add1": "第1次加仓后（3手）",
+    "add2": "第2次加仓后（6手）",
+    "full": "满仓（10手）",
+    "tp1": "止盈第1档已卖（剩2/3）",
+    "tp2": "止盈第2档已卖（剩1/3）",
+    "closed": "已清仓",
+}
+
+# 楠神加仓阶梯
+NANSHEN_ADD_STEPS = [
+    {"drop_pct": 5,  "lots": 2, "desc": "跌5%加2手"},
+    {"drop_pct": 10, "lots": 3, "desc": "跌10%加3手"},
+    {"drop_pct": 18, "lots": 4, "desc": "跌18%加4手"},
+]
+
+
+@dataclass
+class GroupTipSignal:
+    """群友推荐信号"""
+    stock_code: str        # 股票代码
+    stock_name: str        # 股票名称
+    tip_time: datetime     # 推荐时间
+    tipper: str            # 群友昵称
+    reason: str = ""       # 推荐理由
+    entry_price: float = 0.0  # 底仓买入价（0=尚未买入）
+
+
+@dataclass
+class NanshenPosition:
+    """楠神策略持仓"""
+    stock_code: str
+    stock_name: str
+    entry_price: float          # 底仓买入价
+    avg_cost: float             # 当前持仓成本
+    total_shares: int           # 总持仓股数
+    current_stage: str          # 当前阶段（见 NANSHEN_STAGES）
+    build_count: int            # 已加仓次数（0=底仓, 1-3=加仓）
+    last_add_time: datetime     # 上次加仓时间
+    highest_price: float        # 持仓期间最高价
+    entry_time: datetime        # 建仓时间
+    tipper: str                 # 推荐人
+    reason: str = ""            # 推荐理由
+    take_profit_sold: int = 0   # 已止盈卖出次数（0-3）
+    current_price: float = 0.0  # 最新价格
+    pnl_pct: float = 0.0       # 当前盈亏比例 (%)
+    holding_days: int = 0       # 持有天数
+    next_action: str = ""       # 下一步操作建议
 
 
 class StockSelector:
@@ -434,6 +492,27 @@ def format_risk_metrics(risk: RiskMetrics) -> str:
         lines.extend(f"  {w}" for w in warnings)
 
     return "\n".join(lines)
+
+
+def format_nanshen_position(pos: NanshenPosition) -> str:
+    """格式化楠神策略持仓状态"""
+    # 盈亏颜色标记
+    pnl_icon = "📈" if pos.pnl_pct >= 0 else "📉"
+    stage_desc = NANSHEN_STAGES.get(pos.current_stage, pos.current_stage)
+
+    lines = [
+        f"{'─'*45}",
+        f"  {pos.stock_name} ({pos.stock_code})  {pnl_icon} {pos.pnl_pct:+.2f}%",
+        f"{'─'*45}",
+        f"  推荐人: {pos.tipper}",
+        f"  推荐理由: {pos.reason}" if pos.reason else "",
+        f"  阶段: {stage_desc}",
+        f"  持仓: {pos.total_shares}股 | 成本: {pos.avg_cost:.2f} | 现价: {pos.current_price:.2f}",
+        f"  底仓价: {pos.entry_price:.2f} | 最高价: {pos.highest_price:.2f}",
+        f"  持有天数: {pos.holding_days}天",
+        f"  ➡️ 下一步: {pos.next_action}",
+    ]
+    return "\n".join(l for l in lines if l)
 
 
 def main():

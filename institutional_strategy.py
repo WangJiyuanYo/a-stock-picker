@@ -13,7 +13,10 @@ from dataclasses import dataclass, field
 
 from stock_selector import (
     Stock, Sector, TradingSignal, PositionPlan, RiskMetrics,
+    GroupTipSignal, NanshenPosition,
+    NANSHEN_STAGES, NANSHEN_ADD_STEPS,
     Strategy, format_signal, format_position_plan, format_risk_metrics,
+    format_nanshen_position,
 )
 
 
@@ -919,6 +922,407 @@ class RiskManager:
                 RiskManager.MAX_SINGLE_POSITION,
                 RiskManager.MAX_TOTAL_EXPOSURE - risk.total_exposure,
             ),
+        }
+
+
+# ============================================================
+# 楠神策略（群友推票跟随）
+# ============================================================
+
+class NanshenStrategy:
+    """
+    楠神策略：群友推荐股票 → 建1手底仓 → 按规则执行后续操作
+
+    核心规则：
+    1. 群友推荐时立即买入1手（100股）底仓
+    2. 金字塔加仓：跌5%加2手，跌10%加3手，跌18%加4手（满仓10手）
+    3. 止损：持仓成本跌12%清仓 / 单票亏损超总资金3%清仓 / 持有30天未盈利清仓
+    4. 止盈：涨10%卖1/3，涨20%卖1/3，涨30%清仓
+    5. 移动止盈：涨幅超15%后，止损线上移到最高价下方8%
+    6. 同时跟踪上限5只，同行业不超过2只
+    """
+
+    MAX_TRACK = 5           # 同时跟踪上限
+    MAX_PER_STOCK = 10      # 单只最大手数（1000股）
+    STOP_LOSS_PCT = 12      # 主止损百分比
+    TIME_STOP_DAYS = 30     # 时间止损天数
+    MAX_LOSS_OF_TOTAL = 3   # 单票最大亏损占总资金比例 (%)
+    MIN_ADD_INTERVAL = 2    # 加仓最小间隔（交易日）
+    TRAILING_ACTIVATE = 15  # 移动止盈启动涨幅 (%)
+    TRAILING_DISTANCE = 8   # 移动止盈回撤距离 (%)
+
+    # 止盈阶梯
+    TAKE_PROFIT_STEPS = [
+        {"trigger_pct": 10, "sell_ratio": 1/3, "desc": "涨10%卖出1/3"},
+        {"trigger_pct": 20, "sell_ratio": 1/3, "desc": "涨20%卖出1/3"},
+        {"trigger_pct": 30, "sell_ratio": 1.0, "desc": "涨30%清仓"},
+    ]
+
+    def __init__(self, total_capital: float = 1000000):
+        """
+        total_capital: 总资金（用于计算仓位限制）
+        """
+        self.total_capital = total_capital
+        self.positions: Dict[str, NanshenPosition] = {}  # code -> position
+        self.signals: List[GroupTipSignal] = []  # 历史信号记录
+
+    def on_tip_received(
+        self,
+        stock_code: str,
+        stock_name: str,
+        current_price: float,
+        tipper: str,
+        reason: str = "",
+        is_limit_up: bool = False,
+    ) -> Dict:
+        """
+        群友推荐股票时调用
+        返回: {"success": bool, "message": str, "position": NanshenPosition or None}
+        """
+        # 记录信号
+        signal = GroupTipSignal(
+            stock_code=stock_code,
+            stock_name=stock_name,
+            tip_time=datetime.now(),
+            tipper=tipper,
+            reason=reason,
+            entry_price=current_price if not is_limit_up else 0,
+        )
+        self.signals.append(signal)
+
+        # 检查是否已在跟踪
+        if stock_code in self.positions:
+            return {
+                "success": False,
+                "message": f"❌ {stock_name}({stock_code}) 已在跟踪列表中，不重复建仓",
+                "position": self.positions[stock_code],
+            }
+
+        # 检查跟踪数量上限
+        active_count = sum(
+            1 for p in self.positions.values()
+            if p.current_stage not in ("closed",)
+        )
+        if active_count >= self.MAX_TRACK:
+            return {
+                "success": False,
+                "message": f"❌ 跟踪列表已满（{self.MAX_TRACK}只），请先清理再建新仓",
+                "position": None,
+            }
+
+        # 检查是否涨停
+        if is_limit_up:
+            pending = NanshenPosition(
+                stock_code=stock_code,
+                stock_name=stock_name,
+                entry_price=0,
+                avg_cost=0,
+                total_shares=0,
+                current_stage="pending",
+                build_count=0,
+                last_add_time=datetime.now(),
+                highest_price=current_price,
+                entry_time=datetime.now(),
+                tipper=tipper,
+                reason=reason,
+            )
+            self.positions[stock_code] = pending
+            return {
+                "success": False,
+                "message": f"⚠️ {stock_name} 涨停中，标记为待买入，明日开盘建底仓",
+                "position": pending,
+            }
+
+        # 建底仓：买入1手（100股）
+        position = NanshenPosition(
+            stock_code=stock_code,
+            stock_name=stock_name,
+            entry_price=current_price,
+            avg_cost=current_price,
+            total_shares=100,
+            current_stage="base",
+            build_count=0,
+            last_add_time=datetime.now(),
+            highest_price=current_price,
+            entry_time=datetime.now(),
+            tipper=tipper,
+            reason=reason,
+            current_price=current_price,
+        )
+        self.positions[stock_code] = position
+
+        return {
+            "success": True,
+            "message": (
+                f"✅ 建底仓成功！{stock_name}({stock_code})\n"
+                f"   买入1手(100股) @ {current_price}\n"
+                f"   成本: {current_price} | 投入: {current_price * 100:.0f}元"
+            ),
+            "position": position,
+        }
+
+    def check_actions(self, stock_code: str, current_price: float) -> Dict:
+        """
+        检查某只股票的下一步操作
+        返回: {"action": str, "message": str, "details": dict}
+        """
+        if stock_code not in self.positions:
+            return {"action": "none", "message": "该股票不在跟踪列表中"}
+
+        pos = self.positions[stock_code]
+        pos.current_price = current_price
+
+        # 更新最高价
+        if current_price > pos.highest_price:
+            pos.highest_price = current_price
+
+        # 计算持有天数
+        pos.holding_days = (datetime.now() - pos.entry_time).days
+
+        # 计算盈亏
+        if pos.avg_cost > 0:
+            pos.pnl_pct = round((current_price - pos.avg_cost) / pos.avg_cost * 100, 2)
+        else:
+            pos.pnl_pct = 0
+
+        # 待买入状态
+        if pos.current_stage == "pending":
+            pos.next_action = "明日开盘买入1手底仓"
+            return {"action": "wait_buy", "message": "等待买入", "position": pos}
+
+        # 已清仓
+        if pos.current_stage == "closed":
+            pos.next_action = "已清仓，无需操作"
+            return {"action": "closed", "message": "已清仓", "position": pos}
+
+        # === 检查止损 ===
+        stop_result = self._check_stop_loss(pos, current_price)
+        if stop_result:
+            return stop_result
+
+        # === 检查止盈 ===
+        tp_result = self._check_take_profit(pos, current_price)
+        if tp_result:
+            return tp_result
+
+        # === 检查加仓 ===
+        add_result = self._check_add_position(pos, current_price)
+        if add_result:
+            return add_result
+
+        # 无操作，更新下一步建议
+        self._update_next_action(pos, current_price)
+        return {"action": "hold", "message": "持有观察", "position": pos}
+
+    def _check_stop_loss(self, pos: NanshenPosition, current_price: float) -> Optional[Dict]:
+        """检查止损条件"""
+        # 1. 主止损：持仓成本跌12%
+        if pos.avg_cost > 0 and current_price < pos.avg_cost * (1 - self.STOP_LOSS_PCT / 100):
+            loss_pct = round((current_price - pos.avg_cost) / pos.avg_cost * 100, 2)
+            self._close_position(pos, current_price, "止损")
+            return {
+                "action": "stop_loss",
+                "message": f"🛑 触发止损！{pos.stock_name} 亏损{loss_pct}%，全部清仓",
+                "position": pos,
+            }
+
+        # 2. 时间止损：持有30天未盈利
+        if pos.holding_days >= self.TIME_STOP_DAYS and pos.pnl_pct <= 0:
+            self._close_position(pos, current_price, "时间止损")
+            return {
+                "action": "time_stop",
+                "message": f"⏰ 时间止损！{pos.stock_name} 持有{pos.holding_days}天未盈利，清仓",
+                "position": pos,
+            }
+
+        # 3. 单票亏损超总资金3%
+        loss_amount = pos.total_shares * (pos.avg_cost - current_price)
+        max_loss_amount = self.total_capital * self.MAX_LOSS_OF_TOTAL / 100
+        if loss_amount > max_loss_amount:
+            self._close_position(pos, current_price, "金额止损")
+            return {
+                "action": "amount_stop",
+                "message": (
+                    f"🛑 金额止损！{pos.stock_name} 亏损{loss_amount:.0f}元，"
+                    f"超过总资金{self.MAX_LOSS_OF_TOTAL}%限制，清仓"
+                ),
+                "position": pos,
+            }
+
+        # 4. 移动止损（涨幅超15%后启动）
+        if pos.pnl_pct >= self.TRAILING_ACTIVATE:
+            trailing_stop = pos.highest_price * (1 - self.TRAILING_DISTANCE / 100)
+            if current_price < trailing_stop:
+                self._close_position(pos, current_price, "移动止损")
+                return {
+                    "action": "trailing_stop",
+                    "message": (
+                        f"📉 移动止损！{pos.stock_name} 从最高{pos.highest_price}"
+                        f"回撤至{current_price}，触发移动止损清仓"
+                    ),
+                    "position": pos,
+                }
+
+        return None
+
+    def _check_take_profit(self, pos: NanshenPosition, current_price: float) -> Optional[Dict]:
+        """检查止盈条件"""
+        if pos.avg_cost <= 0:
+            return None
+
+        pnl_pct = (current_price - pos.avg_cost) / pos.avg_cost * 100
+
+        for i, step in enumerate(self.TAKE_PROFIT_STEPS):
+            if i < pos.take_profit_sold:
+                continue  # 已执行过该档止盈
+
+            if pnl_pct >= step["trigger_pct"]:
+                sell_ratio = step["sell_ratio"]
+                sell_shares = int(pos.total_shares * sell_ratio)
+                sell_shares = max(100, (sell_shares // 100) * 100)  # 至少卖1手，100整数倍
+
+                if sell_shares >= pos.total_shares:
+                    # 清仓
+                    self._close_position(pos, current_price, "止盈")
+                    return {
+                        "action": "take_profit",
+                        "message": (
+                            f"🎯 止盈清仓！{pos.stock_name} 盈利{pnl_pct:.1f}%，"
+                            f"卖出{pos.total_shares}股 @ {current_price}"
+                        ),
+                        "position": pos,
+                    }
+                else:
+                    # 部分卖出
+                    pos.total_shares -= sell_shares
+                    pos.take_profit_sold = i + 1
+                    if pos.take_profit_sold >= 2:
+                        pos.current_stage = f"tp{pos.take_profit_sold}"
+                    profit = (current_price - pos.avg_cost) * sell_shares
+                    return {
+                        "action": "take_profit_partial",
+                        "message": (
+                            f"🎯 止盈第{i+1}档！{pos.stock_name} 盈利{pnl_pct:.1f}%，"
+                            f"卖出{sell_shares}股 @ {current_price}，"
+                            f"获利{profit:.0f}元，剩余{pos.total_shares}股"
+                        ),
+                        "position": pos,
+                    }
+
+        return None
+
+    def _check_add_position(self, pos: NanshenPosition, current_price: float) -> Optional[Dict]:
+        """检查加仓条件"""
+        if pos.build_count >= len(NANSHEN_ADD_STEPS):
+            return None  # 已满仓
+
+        if pos.entry_price <= 0:
+            return None
+
+        # 检查加仓间隔
+        days_since_last = (datetime.now() - pos.last_add_time).days
+        if days_since_last < self.MIN_ADD_INTERVAL:
+            return None
+
+        # 检查是否触发加仓
+        drop_pct = (pos.entry_price - current_price) / pos.entry_price * 100
+        step = NANSHEN_ADD_STEPS[pos.build_count]
+
+        if drop_pct >= step["drop_pct"]:
+            add_lots = step["lots"]
+            add_shares = add_lots * 100
+
+            # 检查是否超过单只上限
+            new_total = pos.total_shares + add_shares
+            if new_total > self.MAX_PER_STOCK * 100:
+                add_shares = self.MAX_PER_STOCK * 100 - pos.total_shares
+                if add_shares <= 0:
+                    return None
+
+            # 更新持仓
+            total_cost = pos.avg_cost * pos.total_shares + current_price * add_shares
+            pos.total_shares += add_shares
+            pos.avg_cost = round(total_cost / pos.total_shares, 2)
+            pos.build_count += 1
+            pos.last_add_time = datetime.now()
+
+            # 更新阶段
+            stage_map = {1: "add1", 2: "add2", 3: "full"}
+            pos.current_stage = stage_map.get(pos.build_count, "full")
+
+            return {
+                "action": "add_position",
+                "message": (
+                    f"➕ 加仓第{pos.build_count}次！{pos.stock_name}\n"
+                    f"   买入{add_lots}手({add_shares}股) @ {current_price}\n"
+                    f"   新成本: {pos.avg_cost} | 总持仓: {pos.total_shares}股\n"
+                    f"   触发条件: {step['desc']}"
+                ),
+                "position": pos,
+            }
+
+        return None
+
+    def _close_position(self, pos: NanshenPosition, price: float, reason: str):
+        """清仓"""
+        profit = (price - pos.avg_cost) * pos.total_shares if pos.avg_cost > 0 else 0
+        pos.current_stage = "closed"
+        pos.pnl_pct = round((price - pos.avg_cost) / pos.avg_cost * 100, 2) if pos.avg_cost > 0 else 0
+        pos.next_action = f"已清仓({reason})，盈亏: {profit:.0f}元"
+
+    def _update_next_action(self, pos: NanshenPosition, current_price: float):
+        """更新下一步操作建议"""
+        if pos.avg_cost <= 0:
+            pos.next_action = "等待建仓"
+            return
+
+        # 距离下次加仓
+        if pos.build_count < len(NANSHEN_ADD_STEPS):
+            next_step = NANSHEN_ADD_STEPS[pos.build_count]
+            target_price = pos.entry_price * (1 - next_step["drop_pct"] / 100)
+            distance_pct = (current_price - target_price) / current_price * 100
+            pos.next_action = (
+                f"距下次加仓还差{distance_pct:.1f}%（跌至{target_price:.2f}加{next_step['lots']}手）"
+            )
+        else:
+            # 已满仓，关注止盈
+            pnl = pos.pnl_pct
+            if pnl < 10:
+                pos.next_action = f"满仓持有，距止盈第1档还差{10 - pnl:.1f}%"
+            else:
+                pos.next_action = "已满仓，关注止盈信号"
+
+    def get_all_status(self) -> List[NanshenPosition]:
+        """获取所有持仓状态"""
+        result = []
+        for pos in self.positions.values():
+            if pos.current_price > 0 and pos.avg_cost > 0:
+                pos.pnl_pct = round(
+                    (pos.current_price - pos.avg_cost) / pos.avg_cost * 100, 2
+                )
+            pos.holding_days = (datetime.now() - pos.entry_time).days
+            self._update_next_action(pos, pos.current_price)
+            result.append(pos)
+        return result
+
+    def get_summary(self) -> Dict:
+        """获取楠神策略总览"""
+        active = [p for p in self.positions.values() if p.current_stage != "closed"]
+        closed = [p for p in self.positions.values() if p.current_stage == "closed"]
+
+        total_invested = sum(p.total_shares * p.avg_cost for p in active)
+        total_pnl = sum(
+            p.total_shares * (p.current_price - p.avg_cost)
+            for p in active if p.avg_cost > 0
+        )
+
+        return {
+            "active_count": len(active),
+            "closed_count": len(closed),
+            "max_track": self.MAX_TRACK,
+            "total_invested": round(total_invested, 2),
+            "total_pnl": round(total_pnl, 2),
+            "positions": active,
         }
 
 
