@@ -6,7 +6,7 @@
 
 import json
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass
 from enum import Enum
 
@@ -177,10 +177,16 @@ class TradingSignal:
     holding_period: str = "short"  # 持有周期: short(短线)/medium(中线)/long(长线)
     risk_reward_ratio: float = 0.0  # 风险收益比
     confidence: float = 0.0  # 策略置信度 (0-100)
+    # 建仓评估字段
+    entry_score: float = 0.0  # 建仓评分 (0-100)
+    entry_advice: str = ""  # 建仓建议: "可以建仓" / "建议观望"
+    entry_reasons: List[str] = None  # 评分依据明细
 
     def __post_init__(self):
         if self.take_profit_levels is None:
             self.take_profit_levels = []
+        if self.entry_reasons is None:
+            self.entry_reasons = []
 
 
 @dataclass
@@ -382,6 +388,161 @@ class StockSelector:
 
         return filtered
 
+    def evaluate_entry_signal(self, stock: Stock) -> Tuple[float, str, List[str]]:
+        """
+        建仓可行性评估
+        技术面(40分) + 基本面(30分) + 资金面(30分) = 100分
+        返回: (总分, 建议, 评分依据列表)
+        """
+        score = 0.0
+        reasons = []
+
+        # ===== 技术面 (40分) =====
+        tech_score = 0
+
+        # 均线排列 (20分)
+        if stock.ma5 > 0 and stock.ma20 > 0 and stock.ma60 > 0:
+            if stock.ma5 > stock.ma20 > stock.ma60:
+                tech_score += 20
+                reasons.append("[+] 均线多头排列 (+20)")
+            elif stock.ma5 > stock.ma20:
+                tech_score += 12
+                reasons.append("[+] 短期均线向上 (+12)")
+            elif stock.price > stock.ma60:
+                tech_score += 6
+                reasons.append("[+] 股价在60日均线上方 (+6)")
+            else:
+                reasons.append("[-] 均线空头排列 (+0)")
+        else:
+            tech_score += 10  # 无均线数据给基础分
+            reasons.append("[~] 均线数据缺失 (+10)")
+
+        # ATR波动合理性 (10分) — ATR/价格在2%-6%为佳
+        if stock.atr > 0 and stock.price > 0:
+            atr_pct = stock.atr / stock.price * 100
+            if 2.0 <= atr_pct <= 6.0:
+                tech_score += 10
+                reasons.append(f"[+] 波动率合理 {atr_pct:.1f}% (+10)")
+            elif atr_pct < 2.0:
+                tech_score += 6
+                reasons.append(f"[~] 波动率偏低 {atr_pct:.1f}% (+6)")
+            else:
+                tech_score += 3
+                reasons.append(f"[-] 波动率偏高 {atr_pct:.1f}% (+3)")
+        else:
+            tech_score += 5
+            reasons.append("[~] ATR数据缺失 (+5)")
+
+        # 涨幅合理性 (10分) — 2%-8%适度上涨最佳
+        if 2.0 <= stock.change_pct <= 8.0:
+            tech_score += 10
+            reasons.append(f"[+] 涨幅适度 {stock.change_pct}% (+10)")
+        elif 0 < stock.change_pct < 2.0:
+            tech_score += 5
+            reasons.append(f"[~] 涨幅偏小 {stock.change_pct}% (+5)")
+        elif 8.0 < stock.change_pct <= 15.0:
+            tech_score += 4
+            reasons.append(f"[-] 涨幅偏大，追高风险 {stock.change_pct}% (+4)")
+        else:
+            tech_score += 0
+            reasons.append(f"[-] 涨幅过大，不建议追高 {stock.change_pct}% (+0)")
+
+        score += tech_score
+
+        # ===== 基本面 (30分) =====
+        fund_score = 0
+
+        # PE估值 (10分)
+        if stock.pe > 0:
+            if stock.pe <= 15:
+                fund_score += 10
+                reasons.append(f"[+] PE估值合理 {stock.pe:.1f} (+10)")
+            elif stock.pe <= 30:
+                fund_score += 6
+                reasons.append(f"[~] PE偏高 {stock.pe:.1f} (+6)")
+            elif stock.pe <= 60:
+                fund_score += 2
+                reasons.append(f"[-] PE过高 {stock.pe:.1f} (+2)")
+            else:
+                reasons.append(f"[-] PE极高 {stock.pe:.1f} (+0)")
+        else:
+            fund_score += 3
+            reasons.append("[~] PE数据缺失 (+3)")
+
+        # PB估值 (10分)
+        if stock.pb > 0:
+            if stock.pb <= 2.0:
+                fund_score += 10
+                reasons.append(f"[+] PB估值合理 {stock.pb:.2f} (+10)")
+            elif stock.pb <= 5.0:
+                fund_score += 5
+                reasons.append(f"[~] PB偏高 {stock.pb:.2f} (+5)")
+            else:
+                fund_score += 1
+                reasons.append(f"[-] PB过高 {stock.pb:.2f} (+1)")
+        else:
+            fund_score += 3
+            reasons.append("[~] PB数据缺失 (+3)")
+
+        # ROE盈利能力 (10分)
+        if stock.roe > 0:
+            if stock.roe >= 15:
+                fund_score += 10
+                reasons.append(f"[+] ROE优秀 {stock.roe:.1f}% (+10)")
+            elif stock.roe >= 10:
+                fund_score += 7
+                reasons.append(f"[+] ROE良好 {stock.roe:.1f}% (+7)")
+            elif stock.roe >= 5:
+                fund_score += 4
+                reasons.append(f"[~] ROE一般 {stock.roe:.1f}% (+4)")
+            else:
+                fund_score += 1
+                reasons.append(f"[-] ROE偏低 {stock.roe:.1f}% (+1)")
+        else:
+            fund_score += 3
+            reasons.append("[~] ROE数据缺失 (+3)")
+
+        score += fund_score
+
+        # ===== 资金面 (30分) =====
+        money_score = 0
+
+        # 主力资金流向 (15分)
+        if stock.main_fund_flow > 5000:
+            money_score += 15
+            reasons.append(f"[+] 主力资金大幅流入 {stock.main_fund_flow:.0f}万 (+15)")
+        elif stock.main_fund_flow > 0:
+            money_score += 10
+            reasons.append(f"[+] 主力资金净流入 {stock.main_fund_flow:.0f}万 (+10)")
+        elif stock.main_fund_flow > -3000:
+            money_score += 4
+            reasons.append(f"[~] 主力资金小幅流出 {stock.main_fund_flow:.0f}万 (+4)")
+        else:
+            reasons.append(f"[-] 主力资金大幅流出 {stock.main_fund_flow:.0f}万 (+0)")
+
+        # 北向资金 (15分)
+        if stock.north_fund_flow > 3000:
+            money_score += 15
+            reasons.append(f"[+] 北向资金大幅流入 {stock.north_fund_flow:.0f}万 (+15)")
+        elif stock.north_fund_flow > 0:
+            money_score += 10
+            reasons.append(f"[+] 北向资金净流入 {stock.north_fund_flow:.0f}万 (+10)")
+        elif stock.north_fund_flow > -2000:
+            money_score += 4
+            reasons.append(f"[~] 北向资金小幅流出 {stock.north_fund_flow:.0f}万 (+4)")
+        else:
+            reasons.append(f"[-] 北向资金大幅流出 {stock.north_fund_flow:.0f}万 (+0)")
+
+        score += money_score
+
+        # 建仓建议
+        if score >= 60:
+            advice = "可以建仓"
+        else:
+            advice = "建议观望"
+
+        return score, advice, reasons
+
     def select_by_dao(self, stocks: List[Stock]) -> List[TradingSignal]:
         """
         刀刀选股策略
@@ -407,6 +568,9 @@ class StockSelector:
             leaders = self.filter_leading_stocks(sector_stock_list, avg_change)
 
             for stock in leaders:
+                # 建仓可行性评估
+                entry_score, entry_advice, entry_reasons = self.evaluate_entry_signal(stock)
+
                 signal = TradingSignal(
                     stock=stock,
                     strategy=Strategy.DAO,
@@ -415,6 +579,9 @@ class StockSelector:
                     take_profit=round(stock.price * 1.15, 2),  # 15%止盈
                     position_pct=20,  # 初始20%仓位
                     reason=f"板块{sector}龙头，涨幅{stock.change_pct}%，换手率{stock.turnover_rate}%",
+                    entry_score=entry_score,
+                    entry_advice=entry_advice,
+                    entry_reasons=entry_reasons,
                 )
                 signals.append(signal)
 
@@ -563,6 +730,16 @@ def format_signal(signal: TradingSignal) -> str:
         f"初始仓位: {signal.position_pct}%",
         f"推荐理由: {signal.reason}",
     ]
+
+    # 建仓评估信息
+    if signal.entry_score > 0:
+        advice_icon = "✅" if signal.entry_advice == "可以建仓" else "⚠️"
+        lines.append(f"建仓评分: {signal.entry_score:.0f}/100")
+        lines.append(f"建仓建议: {advice_icon} {signal.entry_advice}")
+        if signal.entry_reasons:
+            lines.append("评分依据:")
+            for reason in signal.entry_reasons:
+                lines.append(f"  {reason}")
 
     # 机构级扩展信息
     if signal.take_profit_levels:
